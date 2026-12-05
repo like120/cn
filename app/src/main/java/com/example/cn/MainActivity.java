@@ -834,6 +834,9 @@ public final class MainActivity extends Activity implements BrowserView.Listener
                 + "</body></html>";
     }
 
+    // getSystemWindowInset* and SOFT_INPUT_ADJUST_RESIZE are the required paths on API 26..29;
+    // API 30+ uses WindowInsets.Type above (windowSoftInputMode="adjustResize" is set in manifest).
+    @SuppressWarnings("deprecation")
     private void applySystemBarInsets() {
         rootLayout.setOnApplyWindowInsetsListener(
                 (v, insets) -> {
