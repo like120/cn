@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Phase 6 — Display List, TrueType Rasterizer &amp; PNG</title>
+  <style>
+    body {
+      margin: 0;
+      padding: 24px 32px;
+      background-color: #f1f5f9;
+      color: #0f172a;
+      font: normal 400 16px/1.5 "DejaVu Sans", sans-serif;
+    }
+    h1 { font-size: 26px; margin: 0 0 6px; color: #1e3a8a; }
+    .sub { color: #475569; margin: 0 0 18px; }
+    .card {
+      box-sizing: border-box;
+      width: 700px;
+      background-color: #ffffff;
+      border: 1px solid #cbd5e1;
+      padding: 16px 20px;
+      margin: 0 0 18px;
+    }
+    h2 { font-size: 18px; margin: 0 0 12px; color: #0f766e; }
+    .swatch {
+      display: inline-block;
+      box-sizing: border-box;
+      width: 130px;
+      height: 68px;
+      margin: 0 10px 12px 0;
+      padding: 18px 4px 0;
+      text-align: center;
+      font-size: 14px;
+      background-color: #eff6ff;
+      vertical-align: top;
+    }
+    .b-solid  { border: 5px solid #2563eb; }
+    .b-dashed { border: 5px dashed #2563eb; }
+    .b-dotted { border: 5px dotted #2563eb; }
+    .b-double { border: 9px double #7c3aed; }
+    .b-groove { border: 8px groove #14b8a6; }
+    .b-ridge  { border: 8px ridge #14b8a6; }
+    .b-inset  { border: 8px inset #f59e0b; }
+    .b-outset { border: 8px outset #f59e0b; }
+    .miter {
+      box-sizing: border-box;
+      width: 300px;
+      padding: 10px;
+      border: 10px solid rgba(220, 38, 38, 0.45);
+      background-color: #fef2f2;
+      margin-top: 4px;
+    }
+    .serif { font-family: "DejaVu Serif", serif; }
+    .mono { font-family: "DejaVu Sans Mono", monospace; font-size: 14px; background-color: #f1f5f9; padding: 1px 4px; }
+    .italic { font-style: italic; }
+    .kern { font-size: 28px; letter-spacing: normal; }
+    .decor { text-decoration: underline; color: #1d4ed8; }
+    .strike { text-decoration: line-through; color: #be123c; }
+    .group {
+      opacity: 0.5;
+      width: 320px;
+      height: 64px;
+      background-color: #0ea5e9;
+      border: 2px solid #0369a1;
+    }
+    .overlap {
+      width: 220px;
+      height: 36px;
+      margin-top: 14px;
+      margin-left: 40px;
+      background-color: #facc15;
+      border: 2px solid #a16207;
+    }
+    .clip-box {
+      width: 260px;
+      padding: 6px;
+      background-color: #ecfeff;
+      border: 2px solid #0891b2;
+    }
+  </style>
+</head>
+<body>
+  <h1>Phase 6: Software Rasterizer &amp; TrueType</h1>
+  <p class="sub">Zero-dependency TTF outlines, scanline AA, Appendix E display list &amp; RFC 1950/1951 PNG.</p>
+
+  <div class="card">
+    <h2>1. Nine CSS Border Styles &amp; Seamless Alpha Miters</h2>
+    <div>
+      <span class="swatch b-solid">solid 5px</span>
+      <span class="swatch b-dashed">dashed 5px</span>
+      <span class="swatch b-dotted">dotted 5px</span>
+      <span class="swatch b-double">double 9px</span>
+    </div>
+    <div>
+      <span class="swatch b-groove">groove 8px</span>
+      <span class="swatch b-ridge">ridge 8px</span>
+      <span class="swatch b-inset">inset 8px</span>
+      <span class="swatch b-outset">outset 8px</span>
+    </div>
+    <div class="miter">rgba(220,38,38,0.45) 10px miter — shared edges blend exactly once.</div>
+  </div>
+
+  <div class="card">
+    <h2>2. Typography: Kerning, Synthetic Italic, Decorations</h2>
+    <p class="kern">AVATAR To Wa <b>Bold AVATAR</b> <i>Italic AVATAR</i></p>
+    <p class="serif">Serif: The quick brown fox jumps over 13 lazy dogs. <i>Serif italic &amp; <b>bold italic</b>.</i></p>
+    <p>Code: <code class="mono">for (size_t i = 0; i != n; ++i)</code> in proportional text.</p>
+    <p class="decor">Ancestor underline stays <b>blue across bold</b> and <span style="color:#dc2626">red child text</span> without gaps.</p>
+    <p><span class="strike">Line-through paints above glyphs</span> — Appendix E step 7.2.4.</p>
+  </div>
+
+  <div class="card">
+    <h2>3. Isolated Group Opacity &amp; Geometric List Markers</h2>
+    <div class="group">
+      <div class="overlap">Two overlapping boxes inside opacity: 0.5</div>
+    </div>
+    <ul>
+      <li>Disc marker &amp; shared text baseline</li>
+      <li style="list-style-type: circle">Circle marker</li>
+      <li style="list-style-type: square">Square marker</li>
+      <li style="list-style-type: upper-roman">Upper-roman counter</li>
+    </ul>
+  </div>
+</body>
+</html>

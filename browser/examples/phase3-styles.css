@@ -1,0 +1,35 @@
+/* Phase 3 CSSOM demo: selectors, specificity, shorthands, @media, recovery */
+:root { --brand: #2563eb; }
+
+body {
+  margin: 0;
+  font: normal 400 16px/1.5 "DejaVu Sans", sans-serif;
+  color: #1e293b;
+  background-color: #f8fafc;
+}
+
+#main .card > p:first-child,
+ul.toc li:nth-child(2n+1):not(.disabled) {
+  padding: 8px 16px;
+  border: 1px solid rebeccapurple;
+  margin: 12px auto;
+}
+
+a[href^="https" i]:hover { color: rgb(37, 99, 235) !important; text-decoration: underline; }
+
+.box {
+  width: calc(100% - 2 * 16px);
+  max-width: calc(75% - 24px);
+  background: hsl(210, 40%, 96%) url("bg.png") no-repeat center;
+}
+
+/* Error recovery: broken declaration & bad selector must not break later rules */
+.broken { width: -10px; color: notacolor; height: 40px; }
+p, ???invalid { color: red; }
+
+@media screen and (min-width: 48em) {
+  .box { max-width: 720px; margin: 0 auto; }
+}
+@media (max-width: 600px) {
+  body { font-size: 14px; }
+}

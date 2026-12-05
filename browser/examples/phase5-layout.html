@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Phase 5 — Box Model, Margin Collapse &amp; Inline Flow</title>
+  <style>
+    body { margin: 16px; font: normal 400 16px/1.5 "DejaVu Sans", sans-serif; color: #0f172a; }
+    h1 { font-size: 28px; margin: 0 0 16px; }
+    .panel {
+      box-sizing: border-box;
+      width: 640px;
+      margin: 0 auto 24px;
+      padding: 12px 16px;
+      border: 2px solid #2563eb;
+      background-color: #eff6ff;
+    }
+    /* Parent/child & sibling collapsing */
+    .collapse-a { margin: 24px 0; background-color: #fef3c7; }
+    .collapse-b { margin: 32px 0; background-color: #dcfce7; }
+    .empty { margin: 18px 0 22px; }
+    code { font-family: "DejaVu Sans Mono", monospace; font-size: 14px; background-color: #e2e8f0; padding: 1px 4px; }
+    .center-line { text-align: center; }
+    .justified { text-align: justify; width: 420px; border: 1px dashed #94a3b8; }
+    .chip { display: inline-block; padding: 4px 10px; margin: 0 6px; border: 1px solid #7c3aed; background-color: #f5f3ff; }
+    .pre { white-space: pre; font-family: "DejaVu Sans Mono", monospace; font-size: 13px; }
+  </style>
+</head>
+<body>
+  <h1>Phase 5: Layout Tree &amp; Coordinates</h1>
+  <div class="panel" id="p1">
+    <p>Mixed <b>bold</b>, <i>italic</i>, <code>inline code</code> and <span class="chip">inline-block chip</span> share a baseline and wrap greedily inside the 608px content box.</p>
+    before anonymous run
+    <div class="collapse-a">Margin 24px above &amp; below</div>
+    <div class="empty"></div>
+    <div class="collapse-b">Margin 32px wins over 24px &amp; empty 22px</div>
+    after anonymous run with a forced<br>line break via &lt;br&gt;.
+    <p class="center-line">Centered line (text-align: center)</p>
+    <p class="justified">Justified paragraph spreads inter-word spaces on every wrapped line except the final one.</p>
+    <p>中文混排断行测试： Toy Browser 支持中英文混排与基本行首标点禁则，不会在行首放置句号或逗号。</p>
+  </div>
+  <ol>
+    <li>Anonymous block boxes (§9.2.1.1)</li>
+    <li>Top-chain margin collapse (§8.3.1)</li>
+    <li>Strut &amp; shared baseline (§10.8.1)</li>
+  </ol>
+</body>
+</html>

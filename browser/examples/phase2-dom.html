@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Phase 2 &amp; HTML Parser</title>
+  <style>
+    /* Raw text: <div> and &amp; below are NOT parsed as markup */
+    .card > p::after { content: "<raw>"; }
+  </style>
+</head>
+<body class="demo">
+  <!-- Intentional malformed HTML below to demonstrate error recovery -->
+  <h1>Phase 2 Demo
+  <p>Unclosed paragraph with <b>bold <i>bold+italic</b> still italic</i> &copy; 2026 &#x1F680;
+  <div class="card" data-info='single &quot;quoted&quot;' id=first id=duplicate-dropped>
+    <p>Paragraph implicitly closed by ul:
+    <ul>
+      <li>First item
+      <li>Second item
+      <li>Third item
+    </ul>
+  </div>
+  <table>
+    <tr><td>Cell A<td>Cell B
+    <tr><td>Cell C<td>Cell D
+  </table>
+  <pre>
+Preformatted &amp; preserved newline</pre>
+  <script>if (1 < 2) { console.log("<not-an-element>"); }</script>
+</body>
+</html>

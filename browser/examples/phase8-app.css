@@ -1,0 +1,125 @@
+/* Phase 8 demo stylesheet — loaded via sandboxed file:// through DocumentLoader. */
+body {
+  font-family: "DejaVu Sans", sans-serif;
+  font-size: 14px;
+  margin: 16px;
+  color: #1f2937;
+  background-color: #f3f5f9;
+}
+body.dark {
+  color: #e5e7eb;
+  background-color: #111827;
+}
+
+#topbar {
+  padding: 12px 16px;
+  background-color: #ffffff;
+  border: 1px solid #d6dce6;
+  margin-bottom: 12px;
+}
+body.dark #topbar, body.dark .card {
+  background-color: #1f2937;
+  border-color: #374151;
+}
+h1 { font-size: 24px; margin: 0 0 4px 0; }
+h2 { font-size: 16px; margin: 0 0 8px 0; color: #1d4ed8; }
+body.dark h2 { color: #93c5fd; }
+.accent { color: #2563eb; }
+.subtitle { margin: 0 0 8px 0; font-size: 12px; color: #6b7280; }
+
+.card {
+  display: inline-block;
+  vertical-align: top;
+  box-sizing: border-box;
+  width: 49%;
+  padding: 12px;
+  margin-bottom: 12px;
+  background-color: #ffffff;
+  border: 1px solid #d6dce6;
+}
+.card.wide {
+  display: block;
+  width: 100%;
+}
+p { margin: 6px 0; }
+#count { font-size: 22px; color: #2563eb; }
+
+button {
+  padding: 4px 10px;
+  margin-right: 6px;
+  border: 1px solid #9ca3af;
+  background-color: #e5e7eb;
+  color: #111827;
+  font-size: 13px;
+}
+button:hover { background-color: #d1d5db; }
+button:active { background-color: #9ca3af; }
+button.primary {
+  background-color: #2563eb;
+  border-color: #1d4ed8;
+  color: #ffffff;
+}
+button.primary:hover { background-color: #1d4ed8; }
+button[disabled] {
+  background-color: #cbd5e1;
+  color: #64748b;
+  border-color: #cbd5e1;
+}
+
+.pill {
+  display: inline-block;
+  padding: 1px 8px;
+  font-size: 12px;
+  background-color: #dbeafe;
+  color: #1e40af;
+  border: 1px solid #93c5fd;
+}
+body.dark .pill { background-color: #1e3a8a; color: #dbeafe; }
+
+.log, .meta { font-size: 12px; color: #6b7280; }
+body.dark .log, body.dark .meta { color: #9ca3af; }
+
+#todo-input {
+  width: 170px;
+  height: 22px;
+  padding: 2px 6px;
+  border: 1px solid #9ca3af;
+  background-color: #ffffff;
+  font-size: 13px;
+}
+#todos, #commits { margin: 6px 0; padding-left: 22px; }
+#todos li { padding: 1px 0; }
+#todos li.done { color: #16a34a; text-decoration: line-through; }
+#todos li:hover { background-color: #dbeafe; }
+body.dark #todos li:hover { background-color: #374151; }
+
+#progress-track {
+  display: inline-block;
+  vertical-align: middle;
+  width: 220px;
+  height: 12px;
+  border: 1px solid #9ca3af;
+  background-color: #e5e7eb;
+  margin-left: 8px;
+}
+#progress-bar {
+  width: 0px;
+  height: 10px;
+  background-color: #16a34a;
+}
+body.dark button {
+  background-color: #374151;
+  color: #f3f4f6;
+  border-color: #4b5563;
+}
+body.dark button:hover { background-color: #4b5563; }
+body.dark button.primary { background-color: #2563eb; color: #ffffff; border-color: #3b82f6; }
+body.dark button.primary:hover { background-color: #1d4ed8; }
+body.dark button[disabled] { background-color: #1f2937; color: #6b7280; border-color: #374151; }
+body.dark #todo-input { background-color: #111827; color: #e5e7eb; border-color: #4b5563; }
+body.dark a[href] { color: #60a5fa; }
+body.dark #progress-track { background-color: #111827; border-color: #4b5563; }
+#todos li.done { color: #15803d; }
+body.dark #todos li.done { color: #4ade80; }
+
+footer { font-size: 13px; margin-top: 2px; }

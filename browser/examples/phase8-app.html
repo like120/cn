@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Phase 8 — Interactive Tab</title>
+  <link rel="stylesheet" href="phase8-app.css">
+  <script src="phase8-app.js"></script>
+</head>
+<body>
+  <header id="topbar">
+    <h1>Toy Browser <span class="accent">Phase 8</span></h1>
+    <p class="subtitle">ES2020+ VM · DOM Events · Virtual Event Loop · Incremental Pipeline</p>
+    <button id="theme-btn" type="button">Switch to dark theme</button>
+    <span id="clock" class="pill">t = 0 ms</span>
+  </header>
+
+  <section id="counter-card" class="card">
+    <h2>1. Counter &amp; Capture/Bubble</h2>
+    <p>Count: <strong id="count">0</strong> <span id="parity" class="pill">even</span></p>
+    <button id="dec" type="button" data-step="-1">-1</button>
+    <button id="inc" type="button" data-step="1" class="primary">+1</button>
+    <button id="inc5" type="button" data-step="5">+5</button>
+    <p id="event-log" class="log">Click any button above (target -> bubble)</p>
+  </section>
+
+  <section id="todo-card" class="card">
+    <h2>2. Event-Delegated Todos</h2>
+    <form id="todo-form" action="#todos">
+      <input id="todo-input" type="text" value="Ship Phase 8" placeholder="What next?">
+      <button id="add-todo" type="submit" class="primary">Add</button>
+    </form>
+    <ul id="todos">
+      <li data-id="1">DOM bindings &amp; classList</li>
+      <li data-id="2" class="done">Async/await CPS lowering</li>
+    </ul>
+    <p class="meta"><span id="todo-stats">1 open / 2 total</span> · click a todo to toggle</p>
+  </section>
+
+  <section id="async-card" class="card wide">
+    <h2>3. Async / Await + Virtual Timers</h2>
+    <button id="fetch-btn" type="button" class="primary">Fetch commits (virtual 120 ms)</button>
+    <div id="progress-track"><div id="progress-bar"></div></div>
+    <p id="fetch-status" class="meta">Idle — press Fetch commits</p>
+    <ul id="commits"></ul>
+  </section>
+
+  <footer>
+    <a id="next-link" href="phase8-next.html">Open second page (history back preserves JS state) &rarr;</a>
+  </footer>
+
+  <script>
+    // Inline bootstrap script runs after external phase8-app.js (parser order).
+    window.addEventListener('DOMContentLoaded', () => console.log('inline: DOMContentLoaded seen'));
+  </script>
+</body>
+</html>

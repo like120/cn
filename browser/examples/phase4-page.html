@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html style="--accent: #2563eb; --gap: 12px; font-size: 16px">
+<head>
+  <meta charset="utf-8">
+  <title>Phase 4 — Cascade &amp; Style Tree</title>
+  <style>
+    body { font: normal 400 16px/1.5 "DejaVu Sans", sans-serif; color: #1e293b; background-color: #ffffff; }
+    h1 { color: var(--accent); margin: 0.5em 0; }
+    .card {
+      width: calc(100% - 2 * var(--gap));
+      padding: var(--gap);
+      border: 2px solid currentcolor;
+      margin: 12px auto;
+      background-color: #f1f5f9;
+    }
+    /* Specificity & !important demo: author !important beats normal inline style */
+    .badge { color: #64748b; font-weight: bold; }
+    #cta { color: #dc2626 !important; }
+    ul > li:nth-child(2n) { background-color: #e2e8f0; }
+    p > code { font-family: "DejaVu Sans Mono", monospace; font-size: 0.875em; }
+    .hidden-panel { display: none; }
+    @media screen and (min-width: 700px) {
+      .card { max-width: 640px; }
+    }
+  </style>
+</head>
+<body>
+  <h1 id="title">Cascade &amp; Style Tree</h1>
+  <div class="card" id="intro" style="border-color: var(--accent)">
+    <p>Right-to-left selector matching, <code>!important</code>, inheritance and <code>var()</code>.</p>
+    <a id="cta" class="badge" href="#go" style="color: green">Author !important wins</a>
+  </div>
+  <ul id="list">
+    <li>UA defaults (<code>body { margin: 8px }</code>)</li>
+    <li>Author rules &amp; specificity</li>
+    <li>Inline style vs <code>!important</code></li>
+    <li>Even rows highlighted via <code>:nth-child(2n)</code></li>
+  </ul>
+  <div class="hidden-panel"><p>This subtree generates no boxes.</p></div>
+</body>
+</html>
