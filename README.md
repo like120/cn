@@ -61,13 +61,15 @@
 
 ## 在 Code on the Go（`C-r-1102-1744`）上构建与真机测试
 
-1. 在 Code on the Go 中克隆/打开仓库根目录（确保 `app/` 与 `browser/` 保持同级——`CMakeLists.txt` 通过相对路径引用 `browser/`）。
-2. 确认 IDE 终端中 Android SDK / NDK / CMake 已就绪；**建议首次真机调试前**在 `gradle.properties` 中取消注释：
-   ```properties
-   toyArm64Only=true
+1. 在 Code on the Go 中打开完整解压后的仓库根目录（确保 `app/` 与 `browser/` 保持同级——`CMakeLists.txt` 通过相对路径引用 `browser/`）。若构建脚本输出 `ToyBrowser: removed IDE-scaffolded template path ...`，说明它已自动清掉 IDE 新建向导生成的抽屉模板残留，属正常现象。
+2. **检查并修复手机端 NDK 架构（关键）**：CotG 自带的 `ndk/28.2.13676358` 若报 `/bin/sh: .../linux-x86_64/bin/clang++: not executable: 64-bit ELF file`，说明里面装的是桌面 x86_64 编译器，ARM64 手机无法运行。打开 CotG 的 **Terminal（终端）**，执行：
+   ```bash
+   cd /storage/emulated/0/CodeOnTheGoProjects/cn
+   bash scripts/install-cotg-ndk-aarch64.sh
    ```
-   这样手机端只编译 `arm64-v8a`（40 个 C++20 TU 仅需编一次，比默认 3 ABI 快约 3 倍）；需要通用 APK 时保持注释即可。
-3. 在 IDE 终端（或 Build 菜单）执行：
+   该脚本会下载**同版本号 `28.2.13676358`（r28c）的原生 ARM64 Bionic NDK**（约 140 MiB，校验 SHA-256），把旧 x86_64 NDK 移到 `~/ndk-28.2.13676358-x86_64-backup`（不影响 AGP 版本识别），**不改动已可用的 CMake 3.22.1**。
+3. **建议真机首次编译前**在 `gradle.properties` 中把最后一行改为 `toyArm64Only=true`（去掉 `#`）：只编译 `arm64-v8a`（40 个 C++20 TU 只编一次，比 3 ABI 快约 3 倍）。若此前 CMake 失败过，可先清理缓存：`rm -rf app/.cxx`。
+4. 在 IDE 终端（或 Build 菜单）执行：
    ```bash
    ./gradlew :app:assembleDebug
    ```

@@ -12,18 +12,26 @@ endif()
 if(DEFINED _TOY_NDK_ROOT AND
    (NOT DEFINED ANDROID_HOST_TAG OR ANDROID_HOST_TAG STREQUAL "" OR
     NOT IS_DIRECTORY "${_TOY_NDK_ROOT}/toolchains/llvm/prebuilt/${ANDROID_HOST_TAG}/bin"))
+    if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Android" OR CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|armv8)")
+        set(_TOY_HOST_IS_ARM64 TRUE)
+    else()
+        set(_TOY_HOST_IS_ARM64 FALSE)
+    endif()
     if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Android")
-        set(_TOY_HOST_CANDIDATES linux-aarch64 linux-x86_64)
+        set(_TOY_HOST_CANDIDATES linux-aarch64 linux-arm64 linux-x86_64)
     elseif(CMAKE_HOST_SYSTEM_NAME STREQUAL "Darwin")
         set(_TOY_HOST_CANDIDATES darwin-arm64 darwin-x86_64)
     elseif(CMAKE_HOST_SYSTEM_NAME STREQUAL "Windows")
         set(_TOY_HOST_CANDIDATES windows-x86_64)
+    elseif(_TOY_HOST_IS_ARM64)
+        set(_TOY_HOST_CANDIDATES linux-aarch64 linux-arm64 linux-x86_64)
     else()
-        set(_TOY_HOST_CANDIDATES linux-x86_64 linux-aarch64)
+        set(_TOY_HOST_CANDIDATES linux-x86_64 linux-aarch64 linux-arm64)
     endif()
     file(GLOB _TOY_ALL_PREBUILTS LIST_DIRECTORIES true "${_TOY_NDK_ROOT}/toolchains/llvm/prebuilt/*")
     list(APPEND _TOY_HOST_CANDIDATES ${_TOY_ALL_PREBUILTS})
     list(REMOVE_DUPLICATES _TOY_HOST_CANDIDATES)
+    set(_TOY_WRONG_ARCH_TAG "")
     foreach(_TOY_CANDIDATE IN LISTS _TOY_HOST_CANDIDATES)
         if(IS_ABSOLUTE "${_TOY_CANDIDATE}")
             set(_TOY_PREBUILT_DIR "${_TOY_CANDIDATE}")
@@ -32,20 +40,43 @@ if(DEFINED _TOY_NDK_ROOT AND
         endif()
         if(IS_DIRECTORY "${_TOY_PREBUILT_DIR}/bin" AND IS_DIRECTORY "${_TOY_PREBUILT_DIR}/sysroot")
             get_filename_component(_TOY_HOST_TAG "${_TOY_PREBUILT_DIR}" NAME)
-            set(ANDROID_HOST_TAG "${_TOY_HOST_TAG}")
-            set(ANDROID_HOST_TAG "${_TOY_HOST_TAG}" CACHE STRING "NDK host prebuilt tag" FORCE)
-            if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Android")
-                # CMake's own Android-Determine / Determine-Compiler return early on an "Android"
-                # host ("native Android builds don't use NDK cross tools"). The NDK legacy
-                # toolchain sets clang/clang++, llvm-ar/ranlib/strip, sysroot and all flags purely
-                # from ANDROID_HOST_TAG, and does not overwrite it when host != Linux.
-                set(ANDROID_USE_LEGACY_TOOLCHAIN_FILE TRUE)
-                set(ANDROID_USE_LEGACY_TOOLCHAIN_FILE TRUE CACHE BOOL "Use self-contained NDK toolchain on Android host" FORCE)
+            # On an ARM64 Android host, reject desktop x86_64 NDK binaries (ELF e_machine != 183):
+            # the kernel fails them with "/bin/sh: clang++: not executable: 64-bit ELF file".
+            # ELF header: bytes 0..3 = 7f454c46, bytes 18..19 (LE) = b700 (AArch64) / 3e00 (x86_64).
+            set(_TOY_SKIP_WRONG_ARCH FALSE)
+            if(_TOY_HOST_IS_ARM64 AND EXISTS "${_TOY_PREBUILT_DIR}/bin/clang")
+                file(READ "${_TOY_PREBUILT_DIR}/bin/clang" _TOY_ELF_HDR OFFSET 0 LIMIT 20 HEX)
+                string(SUBSTRING "${_TOY_ELF_HDR}" 36 4 _TOY_EMACHINE)
+                if(_TOY_ELF_HDR MATCHES "^7f454c46" AND NOT _TOY_EMACHINE STREQUAL "b700")
+                    set(_TOY_SKIP_WRONG_ARCH TRUE)
+                    set(_TOY_WRONG_ARCH_TAG "${_TOY_HOST_TAG}")
+                endif()
             endif()
-            message(STATUS "ToyBrowser: using NDK host prebuilt '${_TOY_HOST_TAG}'")
-            break()
+            if(NOT _TOY_SKIP_WRONG_ARCH)
+                set(ANDROID_HOST_TAG "${_TOY_HOST_TAG}")
+                set(ANDROID_HOST_TAG "${_TOY_HOST_TAG}" CACHE STRING "NDK host prebuilt tag" FORCE)
+                if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Android")
+                    # CMake's own Android-Determine / Determine-Compiler return early on an "Android"
+                    # host ("native Android builds don't use NDK cross tools"). The NDK legacy
+                    # toolchain sets clang/clang++, llvm-ar/ranlib/strip, sysroot and all flags purely
+                    # from ANDROID_HOST_TAG, and does not overwrite it when host != Linux.
+                    set(ANDROID_USE_LEGACY_TOOLCHAIN_FILE TRUE)
+                    set(ANDROID_USE_LEGACY_TOOLCHAIN_FILE TRUE CACHE BOOL "Use self-contained NDK toolchain on Android host" FORCE)
+                endif()
+                message(STATUS "ToyBrowser: using NDK host prebuilt '${_TOY_HOST_TAG}'")
+                break()
+            endif()
         endif()
     endforeach()
+    if(NOT DEFINED ANDROID_HOST_TAG OR ANDROID_HOST_TAG STREQUAL "" OR _TOY_SKIP_WRONG_ARCH)
+        if(_TOY_HOST_IS_ARM64 AND _TOY_WRONG_ARCH_TAG)
+            message(FATAL_ERROR
+                "ToyBrowser: NDK at ${_TOY_NDK_ROOT} only contains a desktop '${_TOY_WRONG_ARCH_TAG}' "
+                "compiler, which cannot execute on this ARM64 Android device.\n"
+                "Install the native ARM64 (Bionic) NDK r28c by running this in Code on the Go's terminal:\n"
+                "  bash scripts/install-cotg-ndk-aarch64.sh")
+        endif()
+    endif()
 endif()
 
 project(toybrowser LANGUAGES CXX)

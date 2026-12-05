@@ -15,6 +15,29 @@ val hasValidSigningProps = keystorePropsFile.exists() &&
         keystoreProps[key] != null
     }
 
+// Code on the Go's project wizard scaffolds a Navigation Drawer template when creating/opening a
+// project folder, leaving AndroidX/Material fragments and layouts that break javac and AAPT2 link.
+// None of these paths exist in this repository (UI is built in MainActivity.java); remove them at
+// configuration time so repeated IDE scaffolding can never break the build again.
+val ideScaffoldPaths = listOf(
+    "src/main/java/com/example/cn/ui",
+    "src/main/res/layout",
+    "src/main/res/menu",
+    "src/main/res/navigation",
+    "src/main/res/values/dimens.xml",
+    "src/main/res/drawable/ic_menu_camera.xml",
+    "src/main/res/drawable/ic_menu_gallery.xml",
+    "src/main/res/drawable/ic_menu_slideshow.xml",
+    "src/main/res/drawable/side_nav_bar.xml",
+)
+for (relPath in ideScaffoldPaths) {
+    val scaffoldFile = file(relPath)
+    if (scaffoldFile.exists()) {
+        delete(scaffoldFile)
+        logger.lifecycle("ToyBrowser: removed IDE-scaffolded template path $relPath")
+    }
+}
+
 android {
     namespace = "com.example.cn"
     compileSdk = 36
