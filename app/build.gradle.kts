@@ -88,7 +88,10 @@ android {
     }
 }
 
-tasks.withType<JavaCompile> {
+tasks.withType<JavaCompile>().configureEach {
+    // Gradle core SourceTask.exclude (PatternFilterable on JavaCompile): if the IDE's New Project
+    // wizard scaffolded Navigation Drawer fragments into com/example/cn/ui, javac skips them.
+    exclude("com/example/cn/ui/**")
     options.compilerArgs.add("-Xlint:all")
 }
 
