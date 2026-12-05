@@ -881,3 +881,216 @@ TEST_CASE("paint: GlyphCache L1 direct-map & clear() preserve exact rasterized c
     CHECK_EQ(a2.height, copy_a0.height);
     CHECK(a2.coverage == copy_a0.coverage);
 }
+
+TEST_CASE("style: FontFamilyList CoW default & TextPaintStyle roundtrip preserve DejaVu Sans") {
+    using namespace toy;
+    style::ComputedStyle def;
+    REQUIRE_EQ(def.font_families.size(), size_t{2});
+    CHECK_EQ(def.font_families[0], "DejaVu Sans");
+    CHECK_EQ(def.font_families[1], "sans-serif");
+    auto sp = def.font_families.shared();
+    REQUIRE(sp != nullptr);
+    CHECK_EQ((*sp)[0], "DejaVu Sans");
+    // Inherited copy shares the same underlying list; default == explicit default list.
+    style::ComputedStyle child;
+    child.copy_inherited_from(def);
+    CHECK(child.font_families == def.font_families);
+    CHECK(child.font_families == style::FontFamilyList({"DejaVu Sans", "sans-serif"}));
+    const auto tps = paint::TextPaintStyle::from(def);
+    REQUIRE_EQ(tps.families().size(), size_t{2});
+    CHECK_EQ(tps.families()[0], "DejaVu Sans");
+    const auto rt = tps.to_computed_style();
+    CHECK(rt.font_families == def.font_families);
+    // Non-inherited override detaches cleanly without mutating the parent list.
+    child.font_families = style::FontFamilyList({"serif"});
+    CHECK_EQ(child.font_families.size(), size_t{1});
+    CHECK_EQ(def.font_families[0], "DejaVu Sans");
+    // Default-constructed TextPaintStyle still defaults to {"sans-serif"}.
+    const paint::TextPaintStyle raw;
+    CHECK_EQ(raw.families().size(), size_t{1});
+    CHECK_EQ(raw.to_computed_style().font_families[0], "sans-serif");
+}
+
+TEST_CASE("layout: deeply nested inline-blocks grow IFC pool without invalidating outer atoms") {
+    using namespace toy;
+    // Outer IFC holds word/open atoms across 4 nested inline-block BFC levels (forces
+    // deque growth past initial capacity while outer sc.atoms / sc.line remain live).
+    std::string html =
+        "<html><head><style>"
+        ".ib { display: inline-block; border: 1px solid #123456; padding: 2px; }"
+        "span { vertical-align: middle; }"
+        "</style></head><body><div id='root'>"
+        "before <span>alpha <span class='ib'>L1 word <span class='ib'>L2 word "
+        "<span class='ib'>L3 word <span class='ib'>L4 word</span> tail4</span> tail3</span>"
+        " tail2</span> omega</span> after</div></body></html>";
+    // Also compare against BuiltinTextMeasurer (no TTF dependency) for exact box parity.
+    auto doc1 = html::TreeBuilder(html).parse();
+    auto doc2 = html::TreeBuilder(html).parse();
+    auto st1 = style::build_style_tree(doc1);
+    auto st2 = style::build_style_tree(doc2);
+    layout::LayoutOptions opts;
+    opts.viewport_width = 320.0;
+    opts.viewport_height = 600.0;
+    layout::LayoutTree lt1 = layout::build_and_layout(st1, layout::BuiltinTextMeasurer{}, opts);
+    layout::LayoutTree lt2 = layout::build_and_layout(st2, layout::BuiltinTextMeasurer{}, opts);
+    // Moving LayoutTree must preserve interned tag string_views.
+    layout::LayoutTree moved = std::move(lt1);
+    CHECK_EQ(moved.boxes().size(), lt2.boxes().size());
+    for (size_t i = 1; i < moved.boxes().size(); ++i) {
+        CHECK(describe_box(moved.boxes()[i]) == describe_box(lt2.boxes()[i]));
+        if (moved.boxes()[i].dom_node) {
+            CHECK(moved.boxes()[i].tag == doc1.tag_name(moved.boxes()[i].dom_node));
+        }
+    }
+    int inline_blocks = 0;
+    for (const auto& b : moved.boxes()) {
+        if (b.type == layout::BoxType::kInlineBlock) ++inline_blocks;
+    }
+    CHECK_EQ(inline_blocks, 4);
+}
+
+TEST_CASE("layout: O(N) list ordinals, pre-wrap tabs & has_inline_children flags") {
+    using namespace toy;
+    const std::string html =
+        "<html><head><style>"
+        "ol { margin: 0; padding-left: 40px; }"
+        "li { display: list-item; list-style-type: decimal; }"
+        ".skip { display: block; }"
+        "pre { white-space: pre-wrap; font-family: monospace; font-size: 10px; width: 120px; }"
+        "</style></head><body>"
+        "<ol id='o'><li>one</li><div class='skip'>sep</div><li>two</li> stray <li>three</li></ol>"
+        "<pre id='p'>a\tb\n\tc</pre>"
+        "<div id='empty'></div><div id='inl'>hi <b>there</b></div>"
+        "</body></html>";
+    auto doc = html::TreeBuilder(html).parse();
+    auto st = style::build_style_tree(doc);
+    layout::LayoutOptions opts;
+    opts.viewport_width = 400.0;
+    auto lt = layout::build_and_layout(st, layout::BuiltinTextMeasurer{}, opts);
+
+    std::vector<std::string> markers;
+    for (const auto& b : lt.boxes()) {
+        if (b.type == layout::BoxType::kListMarker) markers.push_back(b.text);
+        if (b.id == layout::kNullBox || b.type == layout::BoxType::kLineBox) continue;
+        if (b.type == layout::BoxType::kInlineBlock && b.parent != layout::kNullBox &&
+            lt[b.parent].type == layout::BoxType::kLineBox) {
+            continue;  // detached/reparented fragments checked below via non-line parents
+        }
+        if (lt[b.parent].type == layout::BoxType::kLineBox) continue;
+        bool expect_inline = false;
+        bool became_ifc = false;
+        for (auto c : b.children) {
+            if (lt[c].is_inline_level()) expect_inline = true;
+            if (lt[c].type == layout::BoxType::kLineBox) became_ifc = true;
+        }
+        // IFC containers had inline children at box-tree build, replaced by LineBoxes.
+        if (became_ifc) {
+            CHECK(b.has_inline_children);
+            continue;
+        }
+        CHECK_EQ(b.has_inline_children, expect_inline);
+    }
+    REQUIRE_EQ(markers.size(), size_t{3});
+    CHECK_EQ(markers[0], "1. ");
+    CHECK_EQ(markers[1], "2. ");
+    CHECK_EQ(markers[2], "3. ");
+
+    // Tab stops: 'a' at col 0 -> 7 spaces; '\n' resets col -> 8 spaces.
+    std::vector<std::string> pre_runs;
+    const auto pre_dom = style::query_selector(doc, doc.root(), "#p");
+    for (const auto& b : lt.boxes()) {
+        if (b.type == layout::BoxType::kText && b.dom_node && doc.parent(b.dom_node) == pre_dom &&
+            !b.text.empty() &&
+            b.border_box.width > 0.0) {
+            pre_runs.push_back(b.text);
+        }
+    }
+    bool saw7 = false, saw8 = false;
+    for (const auto& t : pre_runs) {
+        if (t == std::string(7, ' ')) saw7 = true;
+        if (t == std::string(8, ' ')) saw8 = true;
+    }
+    CHECK(saw7);
+    CHECK(saw8);
+}
+
+TEST_CASE("bench: layout sub-timers bounded by layout_ms and hashes remain deterministic") {
+    using namespace toy;
+    const auto page = browser::generate_bench_page(browser::BenchScale::kMedium);
+    const auto r = browser::run_bench_once(page.html, 1280, 2400);
+    const auto& p = r.profile;
+    CHECK(p.layout_box_tree_ms > 0.0);
+    CHECK(p.layout_ifc_ms > 0.0);
+    CHECK(p.layout_box_tree_ms + p.layout_ifc_ms <= p.layout_ms + 1e-6);
+    const auto r2 = browser::run_bench_once(page.html, 1280, 2400);
+    CHECK_EQ(r.layout_hash, r2.layout_hash);
+    CHECK_EQ(r.png_bytes, r2.png_bytes);
+}
+
+TEST_CASE("layout/paint: build_*_into reuse capacity & match fresh builds after DOM churn") {
+    using namespace toy;
+    browser::TabOptions topts;
+    topts.viewport_width = 800;
+    topts.viewport_height = 600;
+    browser::Tab tab(topts);
+    tab.load_html(
+        "<html><head><style>.ib{display:inline-block;width:90px;border:1px solid red;}"
+        "b{text-decoration:underline;}</style></head><body>"
+        "<div id='host'><p>Hello <b>world</b> one</p><span class='ib'>box <i>a</i></span></div>"
+        "</body></html>");
+    (void)tab.render(false);
+    auto* doc = tab.document();
+    REQUIRE(doc != nullptr);
+    const auto host = style::query_selector(*doc, doc->root(), "#host");
+    REQUIRE(host);
+    // First full relayout via build_and_layout_into reuses outer boxes_ allocation.
+    (void)tab.eval(
+        "const h = document.getElementById('host');"
+        "for (let i = 0; i < 40; i++) {"
+        "  const d = document.createElement('div');"
+        "  d.innerHTML = '<p>item <b>' + i + '</b> text</p><span class=ib>x y</span>';"
+        "  h.appendChild(d);"
+        "}");
+    auto bmp_a = tab.render(true);
+    const auto* lt_a = tab.layout();
+    REQUIRE(lt_a != nullptr);
+    const auto hash_big = browser::layout_geometry_hash(*lt_a);
+
+    auto st_fresh = style::build_style_tree(*doc);
+    paint::TrueTypeTextMeasurer tm(std::make_shared<paint::FontManager>());
+    layout::LayoutOptions lopts;
+    lopts.viewport_width = 800.0;
+    lopts.viewport_height = 600.0;
+    layout::LayoutTree fresh_lt = layout::build_and_layout(st_fresh, tm, lopts);
+    CHECK_EQ(browser::layout_geometry_hash(fresh_lt), hash_big);
+
+    // Shrink DOM then regrow: retained DisplayList storage pointer stays identical when
+    // capacity suffices, and emitted items match a from-scratch DisplayList item-for-item.
+    (void)tab.eval("document.getElementById('host').innerHTML = '<p>tiny</p>';");
+    (void)tab.render(true);
+    (void)tab.eval(
+        "const h2 = document.getElementById('host');"
+        "h2.innerHTML = '<p>Hello <b>world</b> one</p><span class=ib>box <i>a</i></span>';"
+        "for (let i = 0; i < 40; i++) {"
+        "  const d = document.createElement('div');"
+        "  d.innerHTML = '<p>item <b>' + i + '</b> text</p><span class=ib>x y</span>';"
+        "  h2.appendChild(d);"
+        "}");
+    auto bmp_b = tab.render(true);
+    const auto* lt_b = tab.layout();
+    REQUIRE(lt_b != nullptr);
+    CHECK_EQ(browser::layout_geometry_hash(*lt_b), hash_big);
+    CHECK_EQ(bmp_a.width(), bmp_b.width());
+    CHECK_EQ(bmp_a.height(), bmp_b.height());
+    CHECK(bmp_a.premul_pixels() == bmp_b.premul_pixels());
+
+    paint::DisplayList reused;
+    paint::build_display_list_into(fresh_lt, 800, 600, reused);
+    const auto* buf = reused.items.data();
+    const auto cap = reused.items.capacity();
+    const auto debug_a = reused.to_debug_string();
+    paint::build_display_list_into(fresh_lt, 800, 600, reused);
+    CHECK_EQ(reused.items.data(), buf);
+    CHECK_EQ(reused.items.capacity(), cap);
+    CHECK_EQ(reused.to_debug_string(), debug_a);
+}

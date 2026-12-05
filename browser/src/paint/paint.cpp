@@ -42,17 +42,21 @@ struct DecoSpan {
 
 class DisplayListBuilder {
 public:
-    DisplayListBuilder(const layout::LayoutTree& tree, int vw, int vh, const PaintOptions& opts)
-        : tree_(tree), opts_(opts) {
+    DisplayListBuilder(const layout::LayoutTree& tree, int vw, int vh, DisplayList& out,
+                       const PaintOptions& opts)
+        : tree_(tree), opts_(opts), list_(out) {
+        list_.items.clear();
         list_.width = vw;
         list_.height = vh;
         list_.canvas_color = opts.canvas_background;
     }
 
-    DisplayList run() {
+    void run() {
         const LayoutBoxId root = tree_.root();
-        if (!root) return list_;
-        list_.items.reserve(tree_.boxes().size() * 2);
+        if (!root) return;
+        // At most ~1 paint item per laid-out fragment on typical pages (large: 52.7k items
+        // for 106k boxes); avoids reserving 2x (~39 MB) for a half-full item array.
+        list_.items.reserve(tree_.boxes().size());
 
         // CSS Backgrounds 3 §2.11.2: propagate <html> (or <body> if html is transparent)
         // background to the canvas; suppress double-painting on the donating box.
@@ -83,7 +87,6 @@ public:
         emit_box(root, root_donated_);
         clip.op = PaintOp::kPopClip;
         list_.push(clip);
-        return std::move(list_);
     }
 
 private:
@@ -384,7 +387,8 @@ private:
         it.color = st.color;
         it.baseline = b.border_box.y + b.baseline;
         it.text = b.text;
-        it.font = TextPaintStyle::from(st);
+        it.font = TextPaintStyle{st.font_size, st.font_families.shared(),
+                                 st.font_weight, st.font_style};
         it.source_box = id;
         list_.push(std::move(it));
     }
@@ -413,7 +417,7 @@ private:
 
     const layout::LayoutTree& tree_;
     const PaintOptions& opts_;
-    DisplayList list_;
+    DisplayList& list_;
     bool root_donated_ = false;
     bool body_donated_ = false;
     style::StyleNodeId body_sn_ = style::kNullStyleNode;
@@ -459,13 +463,15 @@ void draw_replaced(Canvas& canvas, const DisplayItem& it) {
 }  // namespace
 
 TextPaintStyle TextPaintStyle::from(const style::ComputedStyle& st) {
-    return TextPaintStyle{st.font_size, st.font_families, st.font_weight, st.font_style};
+    return TextPaintStyle{st.font_size, st.font_families.shared(),
+                          st.font_weight, st.font_style};
 }
 
 style::ComputedStyle TextPaintStyle::to_computed_style() const {
     style::ComputedStyle st;
     st.font_size = font_size;
-    st.font_families = font_families;
+    st.font_families = font_families ? style::FontFamilyList(font_families)
+                                     : style::FontFamilyList({"sans-serif"});
     st.font_weight = font_weight;
     st.font_style = font_style;
     return st;
@@ -537,7 +543,14 @@ layout::Rect visual_border_box(const layout::LayoutBox& box) {
 
 DisplayList build_display_list(const layout::LayoutTree& tree, int viewport_width,
                                int viewport_height, const PaintOptions& opts) {
-    return DisplayListBuilder(tree, viewport_width, viewport_height, opts).run();
+    DisplayList list;
+    build_display_list_into(tree, viewport_width, viewport_height, list, opts);
+    return list;
+}
+
+void build_display_list_into(const layout::LayoutTree& tree, int viewport_width,
+                             int viewport_height, DisplayList& out, const PaintOptions& opts) {
+    DisplayListBuilder(tree, viewport_width, viewport_height, out, opts).run();
 }
 
 void render_display_list(const DisplayList& list, Bitmap& target, FontManager& fonts,
@@ -585,7 +598,7 @@ void render_display_list(const DisplayList& list, Bitmap& target, FontManager& f
                 break;
             case PaintOp::kDrawLine: {
                 const int kind = static_cast<int>(it.widths.top);
-                const FontFace face = fonts.select(it.font.font_families, it.font.font_weight,
+                const FontFace face = fonts.select(it.font.families(), it.font.font_weight,
                                                    it.font.font_style);
                 double thick = std::max(1.0, std::round(it.font.font_size / 14.0));
                 double y = it.baseline;
@@ -636,7 +649,7 @@ void render_display_list(const DisplayList& list, Bitmap& target, FontManager& f
             }
             case PaintOp::kDrawText: {
                 const double font_size = it.font.font_size;
-                const FontFace primary = fonts.select(it.font.font_families, it.font.font_weight,
+                const FontFace primary = fonts.select(it.font.families(), it.font.font_weight,
                                                       it.font.font_style);
                 if (!primary.font) {
                     // No system fonts installed: deterministic tofu boxes so layout is inspectable.

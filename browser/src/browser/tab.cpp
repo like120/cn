@@ -571,7 +571,11 @@ void Tab::ensure_layout() {
         lopts.viewport_height = opts_.viewport_height;
         {
             profile::ScopedTimer timer(&profile::PipelineProfile::layout_ms);
-            p.layout_tree.emplace(layout::build_and_layout(*p.style_tree, measurer, lopts));
+            if (p.layout_tree) {
+                layout::build_and_layout_into(*p.style_tree, measurer, *p.layout_tree, lopts);
+            } else {
+                p.layout_tree.emplace(layout::build_and_layout(*p.style_tree, measurer, lopts));
+            }
         }
         ++stats_.layout_builds;
         p.display_list.reset();
@@ -593,7 +597,9 @@ paint::Bitmap Tab::render(bool full_page) {
     if (!p.display_list || p.dl_width != opts_.viewport_width || p.dl_height != full_h ||
         p.dirty >= DirtyHint::kPaint) {
         profile::ScopedTimer timer(&profile::PipelineProfile::display_list_ms);
-        p.display_list = paint::build_display_list(*p.layout_tree, opts_.viewport_width, full_h);
+        if (!p.display_list) p.display_list.emplace();
+        paint::build_display_list_into(*p.layout_tree, opts_.viewport_width, full_h,
+                                       *p.display_list);
         p.dl_width = opts_.viewport_width;
         p.dl_height = full_h;
         p.dirty = DirtyHint::kNone;

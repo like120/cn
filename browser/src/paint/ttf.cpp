@@ -758,7 +758,7 @@ void FontManager::ensure_meta() const {
 }
 
 FontFace FontManager::select(const style::ComputedStyle& style) const {
-    return select(style.font_families, style.font_weight, style.font_style);
+    return select(style.font_families.get(), style.font_weight, style.font_style);
 }
 
 FontFace FontManager::select(const std::vector<std::string>& families, int font_weight,

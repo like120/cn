@@ -25,11 +25,19 @@ enum class PaintOp : uint8_t {
 };
 
 // Self-contained text styling needed by the rasterizer (no dangling StyleTree refs).
+// `font_families` is shared immutable so non-text DisplayItems pay zero heap allocations
+// and text items share the DisplayListBuilder's interned family list instead of deep-copying
+// vector<string> per item.
 struct TextPaintStyle {
     double font_size = 16.0;
-    std::vector<std::string> font_families{"sans-serif"};
+    std::shared_ptr<const std::vector<std::string>> font_families;
     int font_weight = 400;
     style::FontStyle font_style = style::FontStyle::kNormal;
+
+    const std::vector<std::string>& families() const noexcept {
+        static const std::vector<std::string> kDefaultFamilies{"sans-serif"};
+        return font_families ? *font_families : kDefaultFamilies;
+    }
     static TextPaintStyle from(const style::ComputedStyle& st);
     style::ComputedStyle to_computed_style() const;
 };
@@ -61,7 +69,8 @@ public:
     int height = 0;
     css::Color canvas_color = css::Color{255, 255, 255, 255};
 
-    void push(DisplayItem item) { items.push_back(std::move(item)); }
+    void push(DisplayItem&& item) { items.push_back(std::move(item)); }
+    void push(const DisplayItem& item) { items.push_back(item); }
     std::string to_debug_string() const;
 };
 
@@ -73,6 +82,10 @@ public:
 // explicitly `visibility: visible` descendants to paint.
 DisplayList build_display_list(const layout::LayoutTree& tree, int viewport_width,
                                int viewport_height, const PaintOptions& opts = {});
+// Capacity-reusing variant: clears `out.items` in place (retaining its ~10-20 MB buffer
+// across repaints instead of mmap/munmap per frame).
+void build_display_list_into(const layout::LayoutTree& tree, int viewport_width,
+                             int viewport_height, DisplayList& out, const PaintOptions& opts = {});
 
 // Executes a display list onto `target` using TrueType glyph rasterization.
 void render_display_list(const DisplayList& list, Bitmap& target, FontManager& fonts,

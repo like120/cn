@@ -944,12 +944,13 @@ ComputedStyle compute_element_style(const dom::Document& doc, dom::NodeId elemen
     // --- Step D: typography ---
     if (has(P::kFontFamily)) {
         if (const auto* lv = css::get_if<css::ListValue>(&cv(P::kFontFamily))) {
-            out.font_families.clear();
+            FontFamilyList::Vec fams;
+            fams.reserve(lv->items.size());
             for (const auto& item : lv->items) {
-                if (const auto* s = css::get_if<css::StringValue>(&item)) out.font_families.push_back(s->value);
-                else if (const auto* k = css::get_if<Keyword>(&item)) out.font_families.push_back(k->name);
+                if (const auto* s = css::get_if<css::StringValue>(&item)) fams.push_back(s->value);
+                else if (const auto* k = css::get_if<Keyword>(&item)) fams.push_back(k->name);
             }
-            if (out.font_families.empty()) out.font_families = {"DejaVu Sans", "sans-serif"};
+            out.font_families = fams.empty() ? FontFamilyList{} : FontFamilyList(std::move(fams));
         } else if (const auto* s = css::get_if<css::StringValue>(&cv(P::kFontFamily))) {
             out.font_families = {s->value};
         }

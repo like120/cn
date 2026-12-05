@@ -3,6 +3,8 @@
 
 #include <cstdint>
 #include <limits>
+#include <memory>
+#include <unordered_map>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -55,7 +57,8 @@ struct LayoutBox {
 
     style::StyleNodeId style_node = style::kNullStyleNode;  // null for anonymous/line boxes
     dom::NodeId dom_node = dom::kNullNode;
-    std::string tag;  // cached tag name for debugging / <br> / replaced checks
+    // Interned in LayoutTree::tag_pool_ (stable heap strings; empty for anonymous/text boxes).
+    std::string_view tag{};
 
     // Border-box rectangle in absolute page (viewport) CSS px.
     Rect border_box;
@@ -69,6 +72,7 @@ struct LayoutBox {
     double baseline = 0.0;    // distance from border_box.y to baseline (text/inline-block/line)
     bool is_bfc_root = false; // inline-block (and root) establish independent BFCs
     bool top_margin_absorbed = false;  // top margin already committed by ancestor chain
+    bool has_inline_children = false;  // any direct child is_inline_level() at box-tree build
 
     Rect padding_box() const {
         return Rect{border_box.x + border.left, border_box.y + border.top,
@@ -105,8 +109,29 @@ public:
         boxes_.push_back(LayoutBox{});
     }
 
+    // Reuse outer boxes_ capacity across full relayouts (~27 MB on 100k boxes: avoids
+    // mmap/munmap + kernel zero-page faults on every relayout). Inner box buffers are
+    // destroyed with their boxes; tag intern pool is rebuilt for the new pass.
+    void reset(const style::StyleTree& styles) {
+        styles_ = &styles;
+        boxes_.clear();
+        boxes_.emplace_back();
+        tag_intern_.clear();
+        root_ = kNullBox;
+        doc_width_ = 0.0;
+        doc_height_ = 0.0;
+    }
+
     void reserve(size_t n) {
         if (n + 1 > boxes_.capacity()) boxes_.reserve(n + 1);
+    }
+    // Default-construct a box directly in boxes_ (single in-place zero-init; caller fills
+    // fields via operator[](id) without holding references across further box insertions).
+    LayoutBoxId new_box() {
+        const auto id = static_cast<LayoutBoxId>(boxes_.size());
+        boxes_.emplace_back();
+        boxes_.back().id = id;
+        return id;
     }
     LayoutBoxId add_box(LayoutBox box) {
         const auto id = static_cast<LayoutBoxId>(boxes_.size());
@@ -120,7 +145,21 @@ public:
     LayoutBoxId root() const { return root_; }
     void set_root(LayoutBoxId id) { root_ = id; }
     const style::StyleTree& styles() const { return *styles_; }
-    const style::ComputedStyle& style_of(LayoutBoxId id) const;
+    const style::ComputedStyle& style_of(LayoutBoxId id) const {
+        if (boxes_[id].style_node != style::kNullStyleNode) {
+            return (*styles_)[boxes_[id].style_node].style;
+        }
+        return style_of_slow(id);
+    }
+    std::string_view intern_tag(std::string_view tag) {
+        if (tag.empty()) return {};
+        auto it = tag_intern_.find(tag);
+        if (it != tag_intern_.end()) return *it->second;
+        auto owned = std::make_unique<std::string>(tag);
+        std::string_view sv = *owned;
+        tag_intern_.emplace(sv, std::move(owned));
+        return sv;
+    }
 
     // Deepest box whose border box (or padding box for text/inline) contains (x, y).
     LayoutBoxId hit_test(double x, double y) const;
@@ -132,8 +171,10 @@ public:
     std::string to_debug_tree() const;
 
 private:
+    const style::ComputedStyle& style_of_slow(LayoutBoxId id) const;
     const style::StyleTree* styles_;
     std::vector<LayoutBox> boxes_;
+    std::unordered_map<std::string_view, std::unique_ptr<std::string>> tag_intern_;
     LayoutBoxId root_ = kNullBox;
     double doc_width_ = 0.0;
     double doc_height_ = 0.0;
@@ -150,6 +191,9 @@ void layout_tree(LayoutTree& tree, const TextMeasurer& measurer, const LayoutOpt
 // Convenience: StyleTree -> LayoutTree (built + laid out).
 LayoutTree build_and_layout(const style::StyleTree& styles, const TextMeasurer& measurer,
                             const LayoutOptions& opts = {});
+// Capacity-reusing variant: clears `out` in place and rebuilds box tree + layout.
+void build_and_layout_into(const style::StyleTree& styles, const TextMeasurer& measurer,
+                           LayoutTree& out, const LayoutOptions& opts = {});
 
 // Used line-height in px (§10.8.1).
 double used_line_height(const style::ComputedStyle& style, const FontMetrics& fm);

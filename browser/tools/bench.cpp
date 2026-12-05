@@ -142,6 +142,8 @@ int main(int argc, char** argv) {
                    << ",\"deflate_ms\":" << p.deflate_ms
                    << ",\"js_exec_ms\":" << p.js_exec_ms << ",\"gc_ms\":" << p.gc_ms
                    << ",\"selector_match_ms\":" << p.selector_match_ms
+                   << ",\"layout_box_tree_ms\":" << p.layout_box_tree_ms
+                   << ",\"layout_ifc_ms\":" << p.layout_ifc_ms
                    << ",\"selectors_tested\":" << p.selectors_tested
                    << ",\"rules_tested\":" << p.rules_tested << ",\"rules_matched\":" << p.rules_matched
                    << ",\"cascade_records\":" << p.cascade_records << ",\"layout_boxes\":" << p.layout_boxes

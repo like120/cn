@@ -16,33 +16,40 @@ bool collapses_ws(style::WhiteSpace ws) {
            ws == style::WhiteSpace::kPreLine;
 }
 
-bool contains_block_descendant(const style::StyleTree& st, style::StyleNodeId sid) {
-    std::vector<style::StyleNodeId> stack(st[sid].children.rbegin(), st[sid].children.rend());
-    while (!stack.empty()) {
-        const auto id = stack.back();
+bool contains_block_descendant(const style::StyleTree& st, style::StyleNodeId sid,
+                               std::vector<style::StyleNodeId>& stack) {
+    stack.clear();
+    style::StyleNodeId cur = sid;
+    for (;;) {
+        const auto& n = st[cur];
+        for (auto it = n.children.rbegin(); it != n.children.rend(); ++it) {
+            const auto id = *it;
+            const auto& c = st[id];
+            if (c.subtree_display_none || c.is_text ||
+                c.style.display == style::Display::kInlineBlock) {
+                continue;
+            }
+            if (c.style.is_block_level()) return true;
+            stack.push_back(id);
+        }
+        if (stack.empty()) return false;
+        cur = stack.back();
         stack.pop_back();
-        const auto& n = st[id];
-        if (n.subtree_display_none || n.is_text) continue;
-        // Atomic inline-level boxes (inline-block) establish their own BFC and are
-        // NEVER split around block children (CSS 2.2 §9.2.1.1 applies to inline boxes).
-        if (n.style.display == style::Display::kInlineBlock) continue;
-        if (n.style.is_block_level()) return true;
-        for (auto it = n.children.rbegin(); it != n.children.rend(); ++it) stack.push_back(*it);
     }
-    return false;
 }
 
-LayoutBox make_box_for(const style::StyleTree& st, style::StyleNodeId sid) {
+void init_box_for(const style::StyleTree& st, LayoutTree& tree, LayoutBoxId bid,
+                  style::StyleNodeId sid) {
     const auto& sn = st[sid];
-    LayoutBox box;
+    auto& box = tree[bid];
     box.style_node = sid;
     box.dom_node = sn.dom_node;
     if (sn.is_text) {
         box.type = BoxType::kText;
         box.text = sn.text;
-        return box;
+        return;
     }
-    box.tag = std::string(st.document().tag_name(sn.dom_node));
+    box.tag = tree.intern_tag(st.document().tag_name(sn.dom_node));
     if (box.tag == "br") {
         box.type = BoxType::kLineBreak;
     } else if (sn.style.display == style::Display::kInlineBlock || box.tag == "img" ||
@@ -54,76 +61,91 @@ LayoutBox make_box_for(const style::StyleTree& st, style::StyleNodeId sid) {
     } else {
         box.type = BoxType::kInline;
     }
-    return box;
 }
 
-void append_inline_children(const style::StyleTree& st, LayoutTree& tree, LayoutBoxId parent_box,
-                            style::StyleNodeId style_parent);
-void append_block_children(const style::StyleTree& st, LayoutTree& tree, LayoutBoxId block_box,
-                           style::StyleNodeId style_parent);
+struct BoxBuildScratch {
+    std::vector<style::StyleNodeId> dfs;
+};
 
-LayoutBoxId materialize(const style::StyleTree& st, LayoutTree& tree, style::StyleNodeId sid) {
-    LayoutBox b = make_box_for(st, sid);
-    const LayoutBoxId bid = tree.add_box(b);
+void append_inline_children(const style::StyleTree& st, LayoutTree& tree, LayoutBoxId parent_box,
+                            style::StyleNodeId style_parent, BoxBuildScratch& scratch);
+void append_block_children(const style::StyleTree& st, LayoutTree& tree, LayoutBoxId block_box,
+                           style::StyleNodeId style_parent, BoxBuildScratch& scratch);
+
+LayoutBoxId materialize(const style::StyleTree& st, LayoutTree& tree, style::StyleNodeId sid,
+                        BoxBuildScratch& scratch) {
+    const LayoutBoxId bid = tree.new_box();
+    init_box_for(st, tree, bid, sid);
     if (!st[sid].is_text) {
         if (tree[bid].is_inline_level() && tree[bid].type != BoxType::kInlineBlock) {
-            append_inline_children(st, tree, bid, sid);
+            append_inline_children(st, tree, bid, sid, scratch);
         } else {
-            append_block_children(st, tree, bid, sid);
+            append_block_children(st, tree, bid, sid, scratch);
         }
     }
+    bool has_inline = false;
+    for (LayoutBoxId c : tree[bid].children) {
+        if (tree[c].is_inline_level()) { has_inline = true; break; }
+    }
+    tree[bid].has_inline_children = has_inline;
     return bid;
 }
 
 // Splits inline subtrees containing blocks around block boundaries (§9.2.1.1).
 void expand_for_block(const style::StyleTree& st, LayoutTree& tree, style::StyleNodeId sid,
-                      std::vector<LayoutBoxId>& out) {
+                      std::vector<LayoutBoxId>& out, BoxBuildScratch& scratch,
+                      bool has_block_descendant) {
     if (st[sid].is_text || st[sid].style.is_block_level() ||
-        st[sid].style.display == style::Display::kInlineBlock ||
-        !contains_block_descendant(st, sid)) {
-        out.push_back(materialize(st, tree, sid));
+        st[sid].style.display == style::Display::kInlineBlock || !has_block_descendant) {
+        out.push_back(materialize(st, tree, sid, scratch));
         return;
     }
     std::vector<LayoutBoxId> segment;
     auto flush_segment = [&] {
         if (segment.empty()) return;
-        LayoutBox frag = make_box_for(st, sid);
-        frag.type = BoxType::kInline;
-        frag.children = std::move(segment);
-        const LayoutBoxId fid = tree.add_box(frag);
+        const LayoutBoxId fid = tree.new_box();
+        init_box_for(st, tree, fid, sid);
+        tree[fid].type = BoxType::kInline;
+        tree[fid].children = std::move(segment);
         for (LayoutBoxId c : tree[fid].children) tree[c].parent = fid;
+        tree[fid].has_inline_children = !tree[fid].children.empty();
         out.push_back(fid);
         segment.clear();
     };
     for (style::StyleNodeId cid : st[sid].children) {
         if (st[cid].subtree_display_none) continue;
-        if (!st[cid].is_text &&
-            (st[cid].style.is_block_level() || contains_block_descendant(st, cid))) {
+        const bool child_block = !st[cid].is_text && !st[cid].style.is_block_level() &&
+                                 st[cid].style.display != style::Display::kInlineBlock &&
+                                 contains_block_descendant(st, cid, scratch.dfs);
+        if (!st[cid].is_text && (st[cid].style.is_block_level() || child_block)) {
             flush_segment();
-            expand_for_block(st, tree, cid, out);
+            expand_for_block(st, tree, cid, out, scratch, child_block);
         } else {
-            segment.push_back(materialize(st, tree, cid));
+            segment.push_back(materialize(st, tree, cid, scratch));
         }
     }
     flush_segment();
 }
 
 void append_inline_children(const style::StyleTree& st, LayoutTree& tree, LayoutBoxId parent_box,
-                            style::StyleNodeId style_parent) {
+                            style::StyleNodeId style_parent, BoxBuildScratch& scratch) {
     for (style::StyleNodeId cid : st[style_parent].children) {
         if (st[cid].subtree_display_none) continue;
-        const LayoutBoxId bid = materialize(st, tree, cid);
+        const LayoutBoxId bid = materialize(st, tree, cid, scratch);
         tree[bid].parent = parent_box;
         tree[parent_box].children.push_back(bid);
     }
 }
 
 void append_block_children(const style::StyleTree& st, LayoutTree& tree, LayoutBoxId block_box,
-                           style::StyleNodeId style_parent) {
+                           style::StyleNodeId style_parent, BoxBuildScratch& scratch) {
     std::vector<LayoutBoxId> items;
     for (style::StyleNodeId cid : st[style_parent].children) {
         if (st[cid].subtree_display_none) continue;
-        expand_for_block(st, tree, cid, items);
+        const bool child_block = !st[cid].is_text && !st[cid].style.is_block_level() &&
+                                 st[cid].style.display != style::Display::kInlineBlock &&
+                                 contains_block_descendant(st, cid, scratch.dfs);
+        expand_for_block(st, tree, cid, items, scratch, child_block);
     }
 
     bool has_block = false;
@@ -160,13 +182,13 @@ void append_block_children(const style::StyleTree& st, LayoutTree& tree, LayoutB
             }
         }
         if (meaningful) {
-            LayoutBox anon;
-            anon.type = BoxType::kAnonymousBlock;
-            anon.parent = block_box;
-            anon.children = std::move(inline_run);
-            const auto aid = tree.add_box(std::move(anon));
+            const auto aid = tree.new_box();
+            tree[aid].type = BoxType::kAnonymousBlock;
+            tree[aid].parent = block_box;
+            tree[aid].children = std::move(inline_run);
             tree[block_box].children.push_back(aid);
             for (LayoutBoxId cid : tree[aid].children) tree[cid].parent = aid;
+            tree[aid].has_inline_children = true;
         }
         inline_run.clear();
     };
@@ -205,7 +227,7 @@ Rect Rect::intersect(const Rect& o) const {
     return Rect{nx, ny, std::max(0.0, nr - nx), std::max(0.0, nb - ny)};
 }
 
-const style::ComputedStyle& LayoutTree::style_of(LayoutBoxId id) const {
+const style::ComputedStyle& LayoutTree::style_of_slow(LayoutBoxId id) const {
     for (LayoutBoxId cur = id; cur != kNullBox; cur = boxes_[cur].parent) {
         if (boxes_[cur].style_node != style::kNullStyleNode) {
             return (*styles_)[boxes_[cur].style_node].style;
@@ -248,13 +270,16 @@ double used_line_height(const style::ComputedStyle& style, const FontMetrics& fm
 
 LayoutBoxId build_box_tree(const style::StyleTree& styles, LayoutTree& out) {
     if (!styles.root() || styles[styles.root()].subtree_display_none) return kNullBox;
-    out.reserve(styles.nodes().size() * 2);
-    LayoutBox root = make_box_for(styles, styles.root());
-    root.type = BoxType::kBlock;
-    root.is_bfc_root = true;  // root element establishes the root BFC (§9.4.1)
-    const LayoutBoxId rid = out.add_box(root);
+    BoxBuildScratch scratch;
+    const LayoutBoxId rid = out.new_box();
+    init_box_for(styles, out, rid, styles.root());
+    out[rid].type = BoxType::kBlock;
+    out[rid].is_bfc_root = true;  // root element establishes the root BFC (§9.4.1)
     out.set_root(rid);
-    append_block_children(styles, out, rid, styles.root());
+    append_block_children(styles, out, rid, styles.root(), scratch);
+    for (LayoutBoxId c : out[rid].children) {
+        if (out[c].is_inline_level()) { out[rid].has_inline_children = true; break; }
+    }
     return rid;
 }
 

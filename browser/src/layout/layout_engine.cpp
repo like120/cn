@@ -1,12 +1,14 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <deque>
 #include <limits>
 #include <optional>
 #include <string>
 #include <vector>
 
 #include "toy/layout/layout_tree.hpp"
+#include "toy/util/profile.hpp"
 #include "toy/util/string.hpp"
 
 namespace toy::layout {
@@ -83,7 +85,8 @@ struct InlineMetrics {
 class LayoutEngine {
 public:
     LayoutEngine(LayoutTree& tree, const TextMeasurer& measurer, const LayoutOptions& opts)
-        : tree_(tree), m_(measurer), opts_(opts) {}
+        : tree_(tree), m_(measurer), opts_(opts),
+          text_cache_(tree.styles().nodes().size()) {}
 
     void run() {
         const LayoutBoxId root = tree_.root();
@@ -93,7 +96,7 @@ public:
         const VerticalSpec vs = resolve_vertical(st, opts_.viewport_width);
         const double x = hs.margin_left;
         const double y = vs.margin_top;
-        (void)layout_block_interior(root, x, y, hs, vs, opts_.viewport_height);
+        (void)layout_block_interior(root, x, y, hs, vs, opts_.viewport_height, 1);
 
         double max_r = opts_.viewport_width;
         double max_b = tree_[root].border_box.bottom() + vs.margin_bottom;
@@ -127,11 +130,53 @@ private:
         bool bottom_collapses_out = false;
     };
 
-    InlineMetrics inline_metrics(const style::ComputedStyle& st) const {
-        const FontMetrics fm = m_.metrics(st);
+    static InlineMetrics compute_inline_metrics(const TextMeasurer& m,
+                                                const style::ComputedStyle& st) {
+        const FontMetrics fm = m.metrics(st);
         const double lh = used_line_height(st, fm);
         const double half_leading = (lh - (fm.ascent + fm.descent)) * 0.5;
         return InlineMetrics{fm, lh, fm.ascent + half_leading, fm.descent + half_leading};
+    }
+
+    bool is_baseline_valign(style::StyleNodeId sid, const style::ComputedStyle& st) const {
+        if (sid != style::kNullStyleNode && sid < text_cache_.size()) {
+            (void)cached_inline_metrics(sid, st);
+            return text_cache_[sid].baseline_valign;
+        }
+        return st.vertical_align.is_auto() &&
+               (st.vertical_align_keyword.empty() || st.vertical_align_keyword == "baseline");
+    }
+
+    // Font metrics / half-leading / space advance are pure functions of ComputedStyle,
+    // which is immutable for the duration of a layout pass. Cache per StyleNodeId so
+    // repeated words/spaces on many lines skip FontManager::select + TTF metric scaling.
+    const InlineMetrics& cached_inline_metrics(style::StyleNodeId sid,
+                                               const style::ComputedStyle& st) const {
+        if (sid != style::kNullStyleNode && sid < text_cache_.size()) {
+            auto& e = text_cache_[sid];
+            if (!e.has_im) {
+                e.im = compute_inline_metrics(m_, st);
+                e.baseline_valign = st.vertical_align.is_auto() &&
+                                    (st.vertical_align_keyword.empty() ||
+                                     st.vertical_align_keyword == "baseline");
+                e.has_im = true;
+            }
+            return e.im;
+        }
+        scratch_im_ = compute_inline_metrics(m_, st);
+        return scratch_im_;
+    }
+
+    double cached_space_width(style::StyleNodeId sid, const style::ComputedStyle& st) const {
+        if (sid != style::kNullStyleNode && sid < text_cache_.size()) {
+            auto& e = text_cache_[sid];
+            if (!e.has_space) {
+                e.space_width = m_.measure(" ", st);
+                e.has_space = true;
+            }
+            return e.space_width;
+        }
+        return m_.measure(" ", st);
     }
 
     VerticalSpec resolve_vertical(const style::ComputedStyle& st, double cb_width) const {
@@ -279,11 +324,7 @@ private:
         const bool bottom_open = !box.is_bfc_root && !explicit_h && (!min_h || *min_h == 0.0) &&
                                  vs.border_bottom == 0.0 && vs.padding_bottom == 0.0;
 
-        bool has_inline = false;
-        for (LayoutBoxId c : box.children) {
-            if (tree_[c].is_inline_level()) has_inline = true;
-        }
-        if (has_inline) return {m, true};
+        if (box.has_inline_children) return {m, true};
         if (box.children.empty()) return {m, !bottom_open};
 
         double inner_w = cb_width;
@@ -312,14 +353,16 @@ private:
 
     FlowResult layout_block_interior(LayoutBoxId id, double abs_x, double abs_y,
                                      const HorizontalSpec& hs, const VerticalSpec& vs,
-                                     std::optional<double> cb_height) {
+                                     std::optional<double> cb_height, int list_ordinal) {
         const auto& st = tree_.style_of(id);
         tree_[id].border_box = Rect{abs_x, abs_y, hs.content_width + hs.h_extras(), 0.0};
         tree_[id].margin = EdgeSizes{vs.margin_top, hs.margin_right, vs.margin_bottom, hs.margin_left};
         tree_[id].border = EdgeSizes{vs.border_top, hs.border_right, vs.border_bottom, hs.border_left};
         tree_[id].padding = EdgeSizes{vs.padding_top, hs.padding_right, vs.padding_bottom, hs.padding_left};
         const bool is_bfc_root = tree_[id].is_bfc_root;
-        const std::vector<LayoutBoxId> child_ids = tree_[id].children;
+        // tree_[id].children is stable across recursive layout: layout_ifc (has_inline branch)
+        // detaches it before any child placement and place_list_marker appends after this scope.
+        const std::vector<LayoutBoxId>& child_ids = tree_[id].children;
 
         const double v_extras = vs.border_top + vs.border_bottom + vs.padding_top + vs.padding_bottom;
         // CSS 2.2 §9.2.1.1: anonymous blocks carry ONLY inherited properties from their
@@ -341,10 +384,7 @@ private:
         const double content_x = abs_x + hs.border_left + hs.padding_left;
         const double content_y = abs_y + vs.border_top + vs.padding_top;
 
-        bool has_inline = false;
-        for (LayoutBoxId c : child_ids) {
-            if (tree_[c].is_inline_level()) has_inline = true;
-        }
+        const bool has_inline = tree_[id].has_inline_children;
 
         double content_height = 0.0;
         FlowResult fr;
@@ -356,9 +396,12 @@ private:
         } else if (!child_ids.empty()) {
             double cursor = 0.0;
             double pending = 0.0;
+            int next_ordinal = 1;
             for (LayoutBoxId child : child_ids) {
+                const int child_ordinal = next_ordinal;
+                if (tree_.style_of(child).display == style::Display::kListItem) ++next_ordinal;
                 place_block_in_flow(child, content_x, content_y, hs.content_width, explicit_h,
-                                    cursor, pending);
+                                    cursor, pending, child_ordinal);
             }
             const bool min_zero = !min_h || *min_h == 0.0;
             const bool can_collapse_bottom = !is_bfc_root && !explicit_h && min_zero &&
@@ -385,13 +428,14 @@ private:
         if (tree_[id].type == BoxType::kBlock && tree_[id].style_node != style::kNullStyleNode &&
             st.display == style::Display::kListItem &&
             st.list_style_type != style::ListStyleType::kNone) {
-            place_list_marker(id);
+            place_list_marker(id, list_ordinal);
         }
         return fr;
     }
 
     void place_block_in_flow(LayoutBoxId child, double content_x, double content_y, double cb_width,
-                             std::optional<double> cb_height, double& cursor, double& pending) {
+                             std::optional<double> cb_height, double& cursor, double& pending,
+                             int list_ordinal) {
         HorizontalSpec hs;
         VerticalSpec vs;
         if (tree_[child].type == BoxType::kAnonymousBlock) {
@@ -424,7 +468,7 @@ private:
         const double child_border_y = content_y + cursor;
         const double child_x = content_x + hs.margin_left;
         const FlowResult fr =
-            layout_block_interior(child, child_x, child_border_y, hs, vs, cb_height);
+            layout_block_interior(child, child_x, child_border_y, hs, vs, cb_height, list_ordinal);
         cursor = (child_border_y - content_y) + tree_[child].border_box.height;
         if (empty_chain) {
             pending = collapse_margins(empty_pending, vs.margin_bottom);
@@ -480,13 +524,13 @@ private:
                 }
                 if (util::is_ascii_whitespace(static_cast<char>(cp < 128 ? cp : 0)) && cp < 128) {
                     if (preserves_spaces(ws)) {
-                        const double sw = m_.measure(" ", st);
+                        const double sw = cached_space_width(box.style_node, st);
                         acc.cur_pref += sw;
                         acc.max_min = std::max(acc.max_min, unbreakable_run);
                         unbreakable_run = 0.0;
                     } else {
                         acc.pending_space = true;
-                        acc.space_width = m_.measure(" ", st);
+                        acc.space_width = cached_space_width(box.style_node, st);
                         acc.max_min = std::max(acc.max_min, unbreakable_run);
                         unbreakable_run = 0.0;
                     }
@@ -507,14 +551,18 @@ private:
                 }
                 // Consume Latin/ASCII run up to whitespace, CJK, or after hyphen.
                 while (word_end < s.size()) {
+                    const auto byte = static_cast<unsigned char>(s[word_end]);
+                    if (byte < 0x80) {
+                        if (util::is_ascii_whitespace(static_cast<char>(byte)) || byte == '-') break;
+                        ++word_end;
+                        continue;
+                    }
                     const size_t p0 = word_end;
                     const uint32_t c2 = next_codepoint(s, word_end);
-                    if ((c2 < 128 && util::is_ascii_whitespace(static_cast<char>(c2))) ||
-                        is_cjk_ideograph(c2)) {
+                    if (is_cjk_ideograph(c2)) {
                         word_end = p0;
                         break;
                     }
-                    if (c2 == '-') break;
                 }
                 const double w = m_.measure(s.substr(cp_start, word_end - cp_start), st);
                 acc.cur_pref += w;
@@ -579,10 +627,7 @@ private:
             if (st.box_sizing != style::BoxSizing::kBorderBox) w += extras;
             return {w, w};
         }
-        bool has_inline = false;
-        for (LayoutBoxId c : box.children) {
-            if (tree_[c].is_inline_level()) has_inline = true;
-        }
+        const bool has_inline = box.has_inline_children;
         if (has_inline || box.type == BoxType::kText) {
             IntrinsicAcc acc;
             double unbreakable = 0.0;
@@ -607,7 +652,9 @@ private:
     }
 
     void shift_subtree(LayoutBoxId id, double dx, double dy) {
-        std::vector<LayoutBoxId> stack{id};
+        auto& stack = shift_stack_;  // non-reentrant: no layout calls inside
+        stack.clear();
+        stack.push_back(id);
         while (!stack.empty()) {
             const LayoutBoxId cur = stack.back();
             stack.pop_back();
@@ -624,11 +671,17 @@ private:
         AtomKind kind = AtomKind::kWord;
         LayoutBoxId source_box = kNullBox;
         style::StyleNodeId inline_style_node = style::kNullStyleNode;
-        std::string text;
         size_t source_offset = 0;
+        uint32_t text_len = 0;
         double width = 0.0;
-        bool breakable = true;  // collapsible space vs preserved space
+        bool breakable = true;    // collapsible space vs preserved space
+        bool synthesized = false; // synthesized spaces (pending collapse / tab expansion)
     };
+
+    std::string_view atom_text(const Atom& a) const {
+        if (a.synthesized) return std::string_view("        ", a.text_len);
+        return std::string_view(tree_[a.source_box].text).substr(a.source_offset, a.text_len);
+    }
 
     struct FlatState {
         const style::ComputedStyle* cur_style = nullptr;
@@ -645,8 +698,9 @@ private:
         Atom a;
         a.kind = AtomKind::kSpace;
         a.inline_style_node = fs.space_style_node;
-        a.text = " ";
-        a.width = m_.measure(" ", tree_.styles()[fs.space_style_node].style);
+        a.synthesized = true;
+        a.text_len = 1;
+        a.width = cached_space_width(fs.space_style_node, tree_.styles()[fs.space_style_node].style);
         a.breakable = true;
         atoms.push_back(std::move(a));
     }
@@ -725,18 +779,19 @@ private:
             }
             if (cp < 128 && util::is_ascii_whitespace(static_cast<char>(cp))) {
                 if (keep_sp) {
-                    std::string sp = " ";
                     int count = 1;
                     if (cp == '\t') {
                         count = 8 - (tab_col % 8);  // CSS 2.2 §16.6.1: 8-space tab stops
-                        sp.assign(static_cast<size_t>(count), ' ');
                     }
                     Atom a;
                     a.kind = AtomKind::kSpace;
                     a.source_box = id;
                     a.inline_style_node = box.style_node;
-                    a.text = sp;
-                    a.width = m_.measure(sp, st);
+                    a.synthesized = true;
+                    a.text_len = static_cast<uint32_t>(count);
+                    a.width = (count == 1)
+                                  ? cached_space_width(box.style_node, st)
+                                  : m_.measure(atom_text(a), st);
                     a.breakable = (ws == style::WhiteSpace::kPreWrap);
                     atoms.push_back(std::move(a));
                     fs.at_line_start = false;
@@ -768,9 +823,9 @@ private:
                 a.kind = AtomKind::kWord;
                 a.source_box = id;
                 a.inline_style_node = box.style_node;
-                a.text = std::string(s.substr(cp_start, end - cp_start));
-                a.source_offset = cp_start;
-                a.width = m_.measure(a.text, st);
+                                a.source_offset = cp_start;
+                a.text_len = static_cast<uint32_t>(end - cp_start);
+                a.width = m_.measure(s.substr(cp_start, end - cp_start), st);
                 atoms.push_back(std::move(a));
                 i = end;
                 ++tab_col;
@@ -781,6 +836,12 @@ private:
             // Latin / non-CJK unbreakable run (break opportunity after '-').
             size_t end = i;
             while (end < s.size()) {
+                const auto byte = static_cast<unsigned char>(s[end]);
+                if (byte < 0x80) {
+                    if (util::is_ascii_whitespace(static_cast<char>(byte)) || byte == '-') break;
+                    ++end;
+                    continue;
+                }
                 const size_t p0 = end;
                 const uint32_t c2 = next_codepoint(s, end);
                 if ((c2 < 128 && util::is_ascii_whitespace(static_cast<char>(c2))) ||
@@ -788,15 +849,14 @@ private:
                     end = p0;
                     break;
                 }
-                if (c2 == '-') break;  // UAX#14 / CSS Text: break after hyphen
             }
             Atom a;
             a.kind = AtomKind::kWord;
             a.source_box = id;
             a.inline_style_node = box.style_node;
-            a.text = std::string(s.substr(cp_start, end - cp_start));
-            a.source_offset = cp_start;
-            a.width = m_.measure(a.text, st);
+                        a.source_offset = cp_start;
+            a.text_len = static_cast<uint32_t>(end - cp_start);
+            a.width = m_.measure(s.substr(cp_start, end - cp_start), st);
             atoms.push_back(std::move(a));
             i = end;
             ++tab_col;
@@ -819,12 +879,13 @@ private:
             resolve_block_horizontal(st, available_width, true, available_width,
                                      content_w + probe.h_extras());
         const VerticalSpec vs = resolve_vertical(st, available_width);
-        (void)layout_block_interior(id, ml, vs.margin_top, hs, vs, std::nullopt);
+        (void)layout_block_interior(id, ml, vs.margin_top, hs, vs, std::nullopt, 1);
 
         // CSS 2.2 §10.8.1: baseline of an inline-block is the baseline of its last
         // in-flow line box, or its bottom MARGIN edge if it has no line boxes.
         double last_baseline = -1.0;
-        std::vector<LayoutBoxId> stack(tree_[id].children.rbegin(), tree_[id].children.rend());
+        auto& stack = baseline_stack_;  // non-reentrant: runs after interior layout completes
+        stack.assign(tree_[id].children.rbegin(), tree_[id].children.rend());
         while (!stack.empty()) {
             const LayoutBoxId cur = stack.back();
             stack.pop_back();
@@ -843,44 +904,48 @@ private:
     }
 
     struct LineItem {
-        Atom atom;
-        double x = 0.0;       // relative to line content_x (before text-align offset)
-        double width = 0.0;   // includes left edge extras for kOpen, right for kClose
-        double above = 0.0;
+        const Atom* atom = nullptr;
+        double im_above = 0.0;        // uncorrected font-box metrics (pre vertical-align)
+        double im_below = 0.0;
+        double im_line_height = 0.0;
+        double width = 0.0;           // includes left edge extras for kOpen, right for kClose
+        double above = 0.0;           // baseline distance (later converted to top offset)
         double below = 0.0;
-        double shift_up = 0.0;  // vertical-align baseline offset
-        int valign_mode = 0;    // 0=baseline, 1=top, 2=bottom
-        InlineMetrics im;
+        int valign_mode = 0;          // 0=baseline, 1=top, 2=bottom
     };
 
     void resolve_valign(LineItem& item, const style::ComputedStyle& st, const InlineMetrics& strut) {
-        if (item.atom.kind == AtomKind::kAtomic) {
-            const auto& ib = tree_[item.atom.source_box];
+        double im_line_height = item.im_line_height;
+        if (item.atom->kind == AtomKind::kAtomic) {
+            const auto& ib = tree_[item.atom->source_box];
             const double h = ib.margin_box().height;
             item.above = ib.baseline;
             item.below = h - ib.baseline;
-            item.im = inline_metrics(tree_.style_of(ib.parent ? ib.parent : item.atom.source_box));
+            im_line_height = compute_inline_metrics(
+                                 m_, tree_.style_of(ib.parent ? ib.parent : item.atom->source_box))
+                                 .line_height;
         }
+        double shift_up = 0.0;
         const style::Size& va = st.vertical_align;
         const std::string& kw = st.vertical_align_keyword;
         if (kw.empty() && !va.is_auto()) {
-            item.shift_up = va.resolve(item.im.line_height, 0.0);
-            item.above += item.shift_up;
-            item.below -= item.shift_up;
+            shift_up = va.resolve(im_line_height, 0.0);
+            item.above += shift_up;
+            item.below -= shift_up;
             return;
         }
         if (kw == "sub") {
-            item.shift_up = -0.2 * st.font_size;
+            shift_up = -0.2 * st.font_size;
         } else if (kw == "super") {
-            item.shift_up = 0.35 * st.font_size;
+            shift_up = 0.35 * st.font_size;
         } else if (kw == "middle") {
             // Align vertical midpoint to parent baseline + half x-height (§10.8.1).
             const double mid = (item.above - item.below) * 0.5;
-            item.shift_up = strut.fm.x_height * 0.5 - mid;
+            shift_up = strut.fm.x_height * 0.5 - mid;
         } else if (kw == "text-top") {
-            item.shift_up = strut.fm.ascent - item.above;
+            shift_up = strut.fm.ascent - item.above;
         } else if (kw == "text-bottom") {
-            item.shift_up = item.below - strut.fm.descent;
+            shift_up = item.below - strut.fm.descent;
         } else if (kw == "top") {
             item.valign_mode = 1;
             return;
@@ -888,25 +953,47 @@ private:
             item.valign_mode = 2;
             return;
         }
-        if (item.shift_up != 0.0) {
-            item.above += item.shift_up;
-            item.below -= item.shift_up;
+        if (shift_up != 0.0) {
+            item.above += shift_up;
+            item.below -= shift_up;
         }
     }
 
     double layout_ifc(LayoutBoxId container_id, double content_x, double start_y,
                       double avail_width, std::optional<double> cb_height) {
+        // Time only top-level IFCs so nested inline-block BFCs are not double counted.
+        profile::PipelineProfile* prof = profile::active();
+        const bool top_ifc = ifc_depth_ == 0;
+        const auto t0 = (prof && top_ifc) ? profile::Clock::now() : profile::Clock::time_point{};
+        ++ifc_depth_;
+        const double result = layout_ifc_impl(container_id, content_x, start_y, avail_width, cb_height);
+        --ifc_depth_;
+        if (prof && top_ifc) prof->layout_ifc_ms += profile::ms_since(t0);
+        return result;
+    }
+
+    double layout_ifc_impl(LayoutBoxId container_id, double content_x, double start_y,
+                           double avail_width, std::optional<double> cb_height) {
+        if (ifc_pool_.size() < static_cast<size_t>(ifc_depth_)) ifc_pool_.resize(ifc_depth_);
+        IfcScratch& sc = ifc_pool_[static_cast<size_t>(ifc_depth_ - 1)];
+        sc.atoms.clear();
+        sc.inline_roots.clear();
+        const style::StyleNodeId container_sid =
+            tree_[container_id].style_node != style::kNullStyleNode
+                ? tree_[container_id].style_node
+                : styles_parent_node(container_id);
         const auto& cst = tree_.style_of(container_id);
-        const InlineMetrics strut = inline_metrics(cst);
+        const InlineMetrics strut = cached_inline_metrics(container_sid, cst);
         (void)cb_height;  // inline text runs have no percentage-height dependencies
         const bool soft_wrap = allows_soft_wrap(cst.white_space);
 
         // Temporarily detach inline children: they are replaced by LineBox children
         // containing per-line fragments.
-        const std::vector<LayoutBoxId> inline_roots = std::move(tree_[container_id].children);
+        sc.inline_roots = std::move(tree_[container_id].children);
         tree_[container_id].children.clear();
+        const std::vector<LayoutBoxId>& inline_roots = sc.inline_roots;
+        std::vector<Atom>& atoms = sc.atoms;
 
-        std::vector<Atom> atoms;
         FlatState fs;
         fs.space_style_node = tree_[container_id].style_node != style::kNullStyleNode
                                   ? tree_[container_id].style_node
@@ -918,14 +1005,26 @@ private:
             return 0.0;
         }
 
-        // Precompute left/right horizontal edge sizes for inline elements.
-        auto inline_edges = [&](LayoutBoxId src) -> std::pair<double, double> {
+        // Precompute left/right horizontal edge sizes for inline elements; avail_width is
+        // constant across an IFC, so memoize per source box for this IFC generation.
+        ++edges_gen_;
+        if (edges_gen_ == 0) {  // wrapped: reset stamps once per ~4B IFCs
+            for (auto& e : edges_cache_) e.gen = 0;
+            edges_gen_ = 1;
+        }
+        if (edges_cache_.size() < tree_.boxes().size()) edges_cache_.resize(tree_.boxes().size());
+        const uint32_t gen = edges_gen_;
+        auto inline_edges = [&](LayoutBoxId src) -> const std::pair<double, double>& {
+            auto& slot = edges_cache_[src];
+            if (slot.gen == gen) return slot.lr;
             const auto& st = tree_.style_of(src);
             const double l = st.margin.left.resolve(avail_width, 0.0) + st.border_width.left +
                              non_neg(st.padding.left.resolve(avail_width, 0.0));
             const double r = st.margin.right.resolve(avail_width, 0.0) + st.border_width.right +
                              non_neg(st.padding.right.resolve(avail_width, 0.0));
-            return {l, r};
+            slot.lr = {l, r};
+            slot.gen = gen;
+            return slot.lr;
         };
         auto atom_style_node = [&](const Atom& a) -> style::StyleNodeId {
             if (a.kind == AtomKind::kOpen || a.kind == AtomKind::kClose || a.kind == AtomKind::kAtomic) {
@@ -937,8 +1036,10 @@ private:
         double y = start_y;
         size_t atom_idx = 0;
         while (atom_idx < atoms.size()) {
-            std::vector<LineItem> line;
-            std::vector<int> open_stack;  // indices in `line` of kOpen items
+            sc.line.clear();
+            sc.open_stack.clear();
+            std::vector<LineItem>& line = sc.line;
+            std::vector<int>& open_stack = sc.open_stack;  // indices in `line` of kOpen items
             double cur_w = 0.0;
             double trailing_spaces_w = 0.0;
             int breakable_spaces = 0;
@@ -971,24 +1072,32 @@ private:
                 }
 
                 LineItem li;
-                li.atom = a;
+                li.atom = &a;
                 li.width = add_w;
-                li.x = cur_w;
                 if (a.kind == AtomKind::kWord || a.kind == AtomKind::kSpace) {
-                    li.im = inline_metrics(tree_.styles()[a.inline_style_node].style);
-                    li.above = li.im.above;
-                    li.below = li.im.below;
-                    resolve_valign(li, tree_.styles()[a.inline_style_node].style, strut);
+                    const auto& wst = tree_.styles()[a.inline_style_node].style;
+                    const InlineMetrics& im = cached_inline_metrics(a.inline_style_node, wst);
+                    li.im_above = im.above;
+                    li.im_below = im.below;
+                    li.im_line_height = im.line_height;
+                    li.above = im.above;
+                    li.below = im.below;
+                    if (!is_baseline_valign(a.inline_style_node, wst)) {
+                        resolve_valign(li, wst, strut);
+                    }
                 } else if (a.kind == AtomKind::kAtomic) {
                     resolve_valign(li, tree_.style_of(a.source_box), strut);
                 } else {
                     const auto sid = atom_style_node(a);
                     const auto& est = sid ? tree_.styles()[sid].style : cst;
-                    li.im = inline_metrics(est);
+                    const InlineMetrics& im = cached_inline_metrics(sid, est);
                     // Fragment geometry uses its own font box, but non-replaced inline
                     // boxes do not stretch line height (§10.8.1 — excluded below).
-                    li.above = li.im.above;
-                    li.below = li.im.below;
+                    li.im_above = im.above;
+                    li.im_below = im.below;
+                    li.im_line_height = im.line_height;
+                    li.above = im.above;
+                    li.below = im.below;
                 }
 
                 if (a.kind == AtomKind::kOpen) {
@@ -1014,8 +1123,8 @@ private:
             if (line.empty() && !forced_break) break;
 
             // Strip trailing collapsible spaces at line end (§16.6.1).
-            while (!line.empty() && line.back().atom.kind == AtomKind::kSpace &&
-                   line.back().atom.breakable) {
+            while (!line.empty() && line.back().atom->kind == AtomKind::kSpace &&
+                   line.back().atom->breakable) {
                 cur_w -= line.back().width;
                 if (breakable_spaces > 0) --breakable_spaces;
                 line.pop_back();
@@ -1024,8 +1133,8 @@ private:
             double baseline = strut.above;
             double below_max = strut.below;
             for (const auto& li : line) {
-                if (li.valign_mode == 0 && li.atom.kind != AtomKind::kOpen &&
-                    li.atom.kind != AtomKind::kClose) {
+                if (li.valign_mode == 0 && li.atom->kind != AtomKind::kOpen &&
+                    li.atom->kind != AtomKind::kClose) {
                     baseline = std::max(baseline, li.above);
                     below_max = std::max(below_max, li.below);
                 }
@@ -1064,42 +1173,39 @@ private:
                     break;
             }
 
-            LayoutBox lb;
-            lb.type = BoxType::kLineBox;
-            lb.parent = container_id;
-            lb.baseline = baseline;
-            lb.border_box = Rect{content_x, y, avail_width, line_height};
-            const LayoutBoxId line_id = tree_.add_box(lb);
+            const LayoutBoxId line_id = tree_.new_box();
+            tree_[line_id].type = BoxType::kLineBox;
+            tree_[line_id].parent = container_id;
+            tree_[line_id].baseline = baseline;
+            tree_[line_id].border_box = Rect{content_x, y, avail_width, line_height};
             tree_[container_id].children.push_back(line_id);
 
             // Materialize per-line inline fragments & text/atomic boxes.
-            struct OpenFrag {
-                LayoutBoxId source;
-                LayoutBoxId frag;
-                double start_x;
-                double left_extra;
-                InlineMetrics im;
-            };
-            std::vector<OpenFrag> frags;
+            sc.frags.clear();
+            std::vector<OpenFrag>& frags = sc.frags;
             double x_cursor = content_x + align_offset;
             double max_text_right = content_x + align_offset;
 
             auto current_parent = [&]() -> LayoutBoxId {
                 return frags.empty() ? line_id : frags.back().frag;
             };
-
             for (const auto& li : line) {
-                const Atom& a = li.atom;
+                const Atom& a = *li.atom;
                 if (a.kind == AtomKind::kOpen) {
                     const auto& est = tree_.style_of(a.source_box);
                     const auto [l_extra, r_extra] = inline_edges(a.source_box);
                     (void)r_extra;
-                    LayoutBox fb;
+                    const LayoutBoxId parent_id = current_parent();
+                    const auto src_style_node = tree_[a.source_box].style_node;
+                    const auto src_dom_node = tree_[a.source_box].dom_node;
+                    const auto src_tag = tree_[a.source_box].tag;
+                    const LayoutBoxId fid = tree_.new_box();
+                    auto& fb = tree_[fid];
                     fb.type = BoxType::kInline;
-                    fb.parent = current_parent();
-                    fb.style_node = tree_[a.source_box].style_node;
-                    fb.dom_node = tree_[a.source_box].dom_node;
-                    fb.tag = tree_[a.source_box].tag;
+                    fb.parent = parent_id;
+                    fb.style_node = src_style_node;
+                    fb.dom_node = src_dom_node;
+                    fb.tag = src_tag;
                     fb.margin.left = est.margin.left.resolve(avail_width, 0.0);
                     fb.border.left = est.border_width.left;
                     fb.padding.left = non_neg(est.padding.left.resolve(avail_width, 0.0));
@@ -1107,11 +1213,10 @@ private:
                     fb.padding.top = non_neg(est.padding.top.resolve(avail_width, 0.0));
                     fb.padding.bottom = non_neg(est.padding.bottom.resolve(avail_width, 0.0));
                     const double frag_y = y + li.above;
-                    fb.border_box = Rect{x_cursor, frag_y, l_extra, li.im.line_height};
+                    fb.border_box = Rect{x_cursor, frag_y, l_extra, li.im_line_height};
                     fb.baseline = baseline - li.above;
-                    const LayoutBoxId fid = tree_.add_box(fb);
-                    tree_[fb.parent].children.push_back(fid);
-                    frags.push_back({a.source_box, fid, x_cursor, l_extra, li.im});
+                    tree_[parent_id].children.push_back(fid);
+                    frags.push_back({a.source_box, fid, x_cursor});
                     x_cursor += li.width;
                     continue;
                 }
@@ -1142,18 +1247,20 @@ private:
                     continue;
                 }
                 // Word or preserved space
-                LayoutBox tb;
+                const LayoutBoxId parent_id = current_parent();
+                const auto dom_id = a.source_box ? tree_[a.source_box].dom_node : dom::kNullNode;
+                const LayoutBoxId tid = tree_.new_box();
+                auto& tb = tree_[tid];
                 tb.type = BoxType::kText;
-                tb.parent = current_parent();
+                tb.parent = parent_id;
                 tb.style_node = a.inline_style_node;
-                tb.dom_node = a.source_box ? tree_[a.source_box].dom_node : dom::kNullNode;
-                tb.text = a.text;
+                tb.dom_node = dom_id;
+                tb.text = atom_text(a);
                 tb.source_offset = a.source_offset;
                 tb.baseline = baseline - li.above;
-                const double h = li.im.above + li.im.below;
+                const double h = li.im_above + li.im_below;
                 tb.border_box = Rect{x_cursor, y + li.above, a.width, h};
-                const LayoutBoxId tid = tree_.add_box(tb);
-                tree_[tb.parent].children.push_back(tid);
+                tree_[parent_id].children.push_back(tid);
                 x_cursor += a.width;
                 if (a.kind == AtomKind::kSpace && a.breakable && extra_per_space > 0.0) {
                     tb.border_box.width += extra_per_space;  // selection rect covers justification
@@ -1180,17 +1287,11 @@ private:
         return tree_.styles().root();
     }
 
-    void place_list_marker(LayoutBoxId li_id) {
+    void place_list_marker(LayoutBoxId li_id, int ordinal) {
         const LayoutBox& box = tree_[li_id];  // all reads complete before add_box below
         const auto& st = tree_.style_of(li_id);
-        // Determine 1-based ordinal among preceding list-item siblings.
-        int ordinal = 1;
-        if (box.parent) {
-            for (LayoutBoxId sib : tree_[box.parent].children) {
-                if (sib == li_id) break;
-                if (tree_.style_of(sib).display == style::Display::kListItem) ++ordinal;
-            }
-        }
+        // 1-based ordinal among preceding list-item siblings, accumulated in O(1) by the
+        // parent block's flow loop instead of rescanning all preceding siblings per item.
         std::string label;
         switch (st.list_style_type) {
             case style::ListStyleType::kDisc: label = "\xE2\x80\xA2 "; break;    // •
@@ -1212,7 +1313,8 @@ private:
 
         // Find first line box inside this list item.
         LayoutBoxId first_line = kNullBox;
-        std::vector<LayoutBoxId> stack(box.children.rbegin(), box.children.rend());
+        auto& stack = marker_stack_;  // non-reentrant: runs after li children complete
+        stack.assign(box.children.rbegin(), box.children.rend());
         while (!stack.empty() && !first_line) {
             const LayoutBoxId cur = stack.back();
             stack.pop_back();
@@ -1224,7 +1326,7 @@ private:
                 stack.push_back(*it);
             }
         }
-        const InlineMetrics im = inline_metrics(st);
+        const InlineMetrics im = compute_inline_metrics(m_, st);
         const double content_x = box.content_box().x;
         double line_y = box.content_box().y;
         double baseline = im.above;
@@ -1233,28 +1335,62 @@ private:
             baseline = tree_[first_line].baseline;
         }
         const double w = m_.measure(label, st);
-        LayoutBox mb;
+        const LayoutBoxId mid = tree_.new_box();
+        auto& mb = tree_[mid];
         mb.type = BoxType::kListMarker;
         mb.parent = li_id;
         mb.style_node = box.style_node;
         mb.dom_node = box.dom_node;
-        mb.text = label;
+        mb.text = std::move(label);
         mb.baseline = baseline;
         // Outside marker hangs into <ul>/<ol>'s padding-left (CSS 2.2 §12.5.1 simplified).
         mb.border_box = Rect{content_x - w - st.font_size * 0.25, line_y, w, im.above + im.below};
-        const LayoutBoxId mid = tree_.add_box(mb);
         tree_[li_id].children.push_back(mid);
     }
+
+    struct TextCacheEntry {
+        InlineMetrics im{};
+        double space_width = 0.0;
+        bool has_im = false;
+        bool has_space = false;
+        bool baseline_valign = true;
+    };
+    struct OpenFrag {
+        LayoutBoxId source;
+        LayoutBoxId frag;
+        double start_x;
+    };
+    struct IfcScratch {
+        std::vector<Atom> atoms;
+        std::vector<LayoutBoxId> inline_roots;
+        std::vector<LineItem> line;
+        std::vector<int> open_stack;
+        std::vector<OpenFrag> frags;
+    };
+    struct EdgesCacheEntry {
+        std::pair<double, double> lr{0.0, 0.0};
+        uint32_t gen = 0;
+    };
 
     LayoutTree& tree_;
     const TextMeasurer& m_;
     LayoutOptions opts_;
+    mutable std::vector<TextCacheEntry> text_cache_;
+    mutable InlineMetrics scratch_im_{};
+    std::vector<EdgesCacheEntry> edges_cache_;
+    uint32_t edges_gen_ = 0;
+    int ifc_depth_ = 0;
+    std::deque<IfcScratch> ifc_pool_;  // stable refs across nested inline-block IFC resize
+    std::vector<LayoutBoxId> shift_stack_;
+    std::vector<LayoutBoxId> baseline_stack_;
+    std::vector<LayoutBoxId> marker_stack_;
 };
 
 }  // namespace
 
 void layout_tree(LayoutTree& tree, const TextMeasurer& measurer, const LayoutOptions& opts) {
-    tree.reserve(tree.boxes().size() + tree.styles().nodes().size());
+    // Grow only if a caller built an unusually fragmented box tree without reserving.
+    tree.reserve(tree.boxes().size() + tree.styles().nodes().size() * 2);
     LayoutEngine engine(tree, measurer, opts);
     engine.run();
 }
@@ -1262,10 +1398,24 @@ void layout_tree(LayoutTree& tree, const TextMeasurer& measurer, const LayoutOpt
 LayoutTree build_and_layout(const style::StyleTree& styles, const TextMeasurer& measurer,
                             const LayoutOptions& opts) {
     LayoutTree tree(styles);
-    if (build_box_tree(styles, tree)) {
-        layout_tree(tree, measurer, opts);
-    }
+    build_and_layout_into(styles, measurer, tree, opts);
     return tree;
+}
+
+void build_and_layout_into(const style::StyleTree& styles, const TextMeasurer& measurer,
+                           LayoutTree& out, const LayoutOptions& opts) {
+    out.reset(styles);
+    // Box tree (~3.5x style nodes) + line boxes & per-line fragments (~5.7x total):
+    // reserve once up front so neither box-tree build nor IFC fragment emission moves boxes.
+    out.reserve(styles.nodes().size() * 6);
+    bool built = false;
+    {
+        profile::ScopedTimer timer(&profile::PipelineProfile::layout_box_tree_ms);
+        built = static_cast<bool>(build_box_tree(styles, out));
+    }
+    if (built) {
+        layout_tree(out, measurer, opts);
+    }
 }
 
 }  // namespace toy::layout

@@ -247,3 +247,32 @@ CLI 用法：
 | large | 322.42 | **198.39** | **16.57×** | 150.15 → 62.78 | 657,530 → 190,920 | 逐位一致 (`0xaa77f257` / `0x9f96c850f5e42987`) |
 
 large 页增量更新（同次 best-of-5）：全部价格变色 **199.44 → 113.03 ms**（样式+规则 **134.33 → 62.83 ms**，0 次重排）；单节点变色 **52.90 → 35.36 ms**（样式 **0.022 ms**）；100 次同值写入 **18.08 ms**（0 次样式构建）。下一热点：large 初始布局 **47.47 ms**、DisplayList 构建 **10.28 ms**，以及增量更新中的全画布光栅化（large 单节点更新总耗时 35.36 ms 中光栅化占约 18 ms）。
+
+### Phase 10.5 布局树构建、行内格式化（IFC）、字体族 CoW 与 DisplayList 复用
+
+依据 10.4 `--runs=5` 热点（large 页 `layout` **47.47 ms** / 106,033 盒，`display_list` 初始 **10.28 ms**、增量 **18.97 ms**）。新增非重叠子计时 `layout_box_tree_ms` 与顶层 `layout_ifc_ms`（递归 inline-block 深度保护，不重复计时；当无活跃 `ScopedSession` 时仅一次 TLS 判空）。细分实测显示布局耗时约 83% 在 IFC（含原子 inline-block 内部 BFC），其中每行临时 vector 分配、行片段物化、重复字体度量解析与盒拷贝占主导；`getrusage` 实测单次 large 全流程约 10 万次 minor page faults（大缓冲反复 `mmap`/`munmap` 触发内核清零缺页）。
+
+- **盒树构建（`layout_box_tree`）**：
+  - `contains_block_descendant` 复用同一 `BoxBuildScratch::dfs` 栈（消除每个行内元素的临时 `vector` 堆分配），`expand_for_block` 接收已计算的 `has_block_descendant`，不再对同一子树重复扫描。
+  - `LayoutBox::tag` 由 `std::string`（32 B）改为指向 `LayoutTree` 内部 `unique_ptr<std::string>` 驻留池的 `std::string_view`（16 B，跨 `LayoutTree` move 地址稳定，单盒 240→224 B 且省 6.6 万次字符串构造）。
+  - 盒树构建期一次性记录 `LayoutBox::has_inline_children`，替代 `chain_of` / `layout_block_interior` / `intrinsic_block` 中对子盒的重复线性扫描；`LayoutTree::style_of` 非空 `style_node` 快路径内联到头文件。
+- **BFC / IFC 排版**：
+  - 全部 `add_box(lvalue)` 改为原地 `LayoutTree::new_box()`（直接在 `boxes_` 尾部单次构造，消除“栈上零初始化 224 B → 按值传参拷贝 → move 入 vector”三次写入）；`layout_block_interior` 不再拷贝整个 `children` vector；`build_and_layout` 入口按 `6 × style_nodes` 一次性预留容量，消除盒树与 IFC 中途扩容搬移数十 MB 盒数组。
+  - 列表项序号改为父块流式循环 O(1) 递推 `next_ordinal`（与原 `tree_.style_of(sib).display == kListItem` 判定逐字一致），消除长列表 `place_list_marker` 的 O(N²) 前序兄弟重扫。
+  - `Atom` 由拥有 `std::string` 改为 `(source_box, source_offset, text_len, synthesized)` 切片描述（合成空白/制表符指向静态 8 空格字面量），既零字符串分配又彻底免疫 `boxes_` 扩容时 SSO 地址变化；`LineItem` 持有 `const Atom*` 并将未使用的 `x`、`shift_up` 及冗余 `FontMetrics` 移除（112→64 B），`OpenFrag` 移除未读字段（80→16 B）。
+  - 按 IFC 深度的 `std::deque<IfcScratch>` 复用 `atoms` / `inline_roots` / `line` / `open_stack` / `frags` 缓冲（`deque` 保证嵌套 inline-block 触发池增长时外层引用稳定）；`shift_subtree` / 末行基线查找 / 首行查找复用非重入成员栈。
+  - 按 `StyleNodeId` 记忆化 `InlineMetrics`（`FontManager::select` + TTF 度量 + half-leading）、空格步宽与 `vertical-align: baseline` 标志；Latin 词扫描对 ASCII 字节走无 UTF-8 解码快路径（停止字符集与原码点循环完全一致）。
+- **字体族 CoW 与 DisplayList 构建**：
+  - 新增不可变值语义 `style::FontFamilyList`（`shared_ptr<const vector<string>>`，空指针表示默认 `{"DejaVu Sans","sans-serif"}`，零默认堆分配；相等比较先比指针）。`ComputedStyle` 继承与 `StyleNode` 拷贝由深拷贝字符串 vector 降为单次引用计数；`TextPaintStyle::font_families` 直接共享同一 `shared_ptr`，消除非文本 `DisplayItem` 的默认 vector 堆分配与文本项深拷贝；`DisplayList` 预留由 `2×boxes`（39 MB）收敛为 `boxes`。
+  - 新增容量复用接口 `build_and_layout_into` 与 `build_display_list_into`：`Tab` 在已持有 `LayoutTree` / `DisplayList` 时原地 `clear()` 重建，保留底层 ~27 MB / ~20 MB 缓冲，存活页增量更新不再反复 `mmap`/`munmap`。
+- **回归测试（+5 项）**：`FontFamilyList` 默认值/`shared()` 非空/`TextPaintStyle` 往返保留 `DejaVu Sans`（覆盖无 `font-family` 声明页面回退 bug）；4 层嵌套 inline-block 撑大 IFC 池时外层 atom/片段不悬垂且 move 后驻留 tag 稳定；混合兄弟/匿名块列表序号、`pre-wrap` 制表符展开与 `has_inline_children` 语义；`layout_box_tree + layout_ifc <= layout_ms` 遥测上界；DOM 缩小再增长后 `build_*_into` 复用容量且与全新构建几何/像素/调试输出完全一致。Release `-O3 -Werror`（0 警告）与 Debug ASan/UBSan + `_GLIBCXX_ASSERTIONS` 均 **130 passed / 0 failed / 6463 assertions**，`make RELEASE=1 demos` rc=0。
+
+以下为 `--runs=9`（`bench-results/phase10-5-final.{md,json}`，1280×2400，best-of-9；注：共享宿主机存在 ±20% 邻居噪声，同轮以未改动的 `selector_match` 归一化校验，large `layout/selector_match` 由 10.4 的 1.88 降至 **1.38**）：
+
+| 页面 | 10.4 引擎总耗时 (ms) | 10.5 引擎总耗时 (ms) | 相对最初基线 | `layout` (ms) 10.4 → 10.5 | 初始 `display_list` (ms) 10.4 → 10.5 | pixel_crc32 / layout_hash |
+|---|---:|---:|---:|---:|---:|---|
+| small | 42.52 | **32.81** | 7.31× | 0.33 → 0.15 | 0.06 → 0.03 | 逐位一致 (`0x8033f29e` / `0xb3813fc8a5431a90`) |
+| medium | 64.58 | **64.49** | 5.73× | 3.17 → 1.79 | 0.85 → 0.36 | 逐位一致 (`0xa00510af` / `0x300df05094d79f7c`) |
+| large | 198.39 | **183.05** | **17.96×** | 47.47 → 32.31 | 10.28 → 8.60 | 逐位一致 (`0xaa77f257` / `0x9f96c850f5e42987`) |
+
+large 页存活 Tab 增量更新（10.4 → 10.5）：全部价格变色 **113.03 → 85.46 ms**（其中 DisplayList 重建 **18.97 → 6.43 ms**，−66.1%，0 次重排）；单节点变色 **35.36 → 20.56 ms**（样式 **0.017 ms**，其余主要为 DisplayList 重建与全画布光栅化）；100 次同值写入 **18.08 → 14.47 ms**。下一阶段（10.6）针对单节点/局部变色仍需整条 DisplayList 重建（~4–6 ms）与整帧 1280×2400 光栅化（~15–18 ms）以及滚动时整条 DisplayList 深拷贝进行脏矩形与零拷贝滚动优化。

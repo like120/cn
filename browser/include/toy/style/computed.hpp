@@ -105,6 +105,44 @@ struct LineHeight {
     bool operator==(const LineHeight&) const = default;
 };
 
+// Copy-on-write font-family list (Phase 10.5): initial value {"DejaVu Sans", "sans-serif"}
+// is represented by nullptr (zero heap allocation per ComputedStyle); inherited copies
+// bump one atomic refcount, and equality checks pointer identity before element compare.
+class FontFamilyList {
+public:
+    using Vec = std::vector<std::string>;
+    FontFamilyList() = default;
+    FontFamilyList(std::initializer_list<std::string> init)
+        : ptr_(std::make_shared<Vec>(init)) {}
+    explicit FontFamilyList(const Vec& v) : ptr_(std::make_shared<const Vec>(v)) {}
+    explicit FontFamilyList(Vec&& v) : ptr_(std::make_shared<const Vec>(std::move(v))) {}
+    explicit FontFamilyList(std::shared_ptr<const Vec> shared) : ptr_(std::move(shared)) {}
+
+    const Vec& get() const noexcept {
+        static const Vec kDefault{"DejaVu Sans", "sans-serif"};
+        return ptr_ ? *ptr_ : kDefault;
+    }
+    std::shared_ptr<const Vec> shared() const noexcept {
+        if (ptr_) return ptr_;
+        // Non-owning shared_ptr over the process-lifetime default list so consumers that
+        // distinguish null (their own default) from a concrete list still see DejaVu Sans.
+        static const std::shared_ptr<const Vec> kDefaultShared(&get(), [](const Vec*) {});
+        return kDefaultShared;
+    }
+    size_t size() const noexcept { return ptr_ ? ptr_->size() : 2; }
+    bool empty() const noexcept { return size() == 0; }
+    const std::string& operator[](size_t i) const noexcept { return get()[i]; }
+    Vec::const_iterator begin() const noexcept { return get().begin(); }
+    Vec::const_iterator end() const noexcept { return get().end(); }
+
+    bool operator==(const FontFamilyList& o) const noexcept {
+        return ptr_ == o.ptr_ || get() == o.get();
+    }
+
+private:
+    std::shared_ptr<const Vec> ptr_;
+};
+
 using CustomPropertyMap =
     std::unordered_map<std::string, css::CssValue, util::TransparentStringHash, std::equal_to<>>;
 
@@ -114,7 +152,7 @@ struct ComputedStyle {
     css::Color background_color = css::Color::transparent();
 
     double font_size = 16.0;
-    std::vector<std::string> font_families = {"DejaVu Sans", "sans-serif"};
+    FontFamilyList font_families{};
     int font_weight = 400;
     FontStyle font_style = FontStyle::kNormal;
     LineHeight line_height{};

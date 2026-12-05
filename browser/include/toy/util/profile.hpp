@@ -25,6 +25,8 @@ struct PipelineProfile {
 
     // Sub-timers (nested inside a stage above; NOT added again into total):
     double selector_match_ms = 0.0;  // inside style_compute_ms
+    double layout_box_tree_ms = 0.0; // inside layout_ms (StyleTree -> unlaid-out box tree)
+    double layout_ifc_ms = 0.0;      // inside layout_ms (top-level IFC passes, non-nested)
     double png_filter_ms = 0.0;      // inside png_encode_ms (adaptive row filtering)
     double deflate_ms = 0.0;         // inside png_encode_ms
     double gc_ms = 0.0;              // mark-sweep pause time (subset of js_exec_ms when during JS)

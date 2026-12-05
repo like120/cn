@@ -403,6 +403,8 @@ std::string format_bench_stage_table(const BenchResult& r) {
     row("style_compute", p.style_compute_ms);
     subrow("selector_match", p.selector_match_ms, p.style_compute_ms);
     row("layout", p.layout_ms);
+    subrow("layout_box_tree", p.layout_box_tree_ms, p.layout_ms);
+    subrow("layout_ifc", p.layout_ifc_ms, p.layout_ms);
     row("display_list", p.display_list_ms);
     row("rasterize", p.rasterize_ms);
     row("png_unpremul", p.png_unpremul_ms);
