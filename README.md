@@ -74,10 +74,10 @@
    ./gradlew :app:assembleDebug
    ```
    产物：`app/build/outputs/apk/debug/app-debug.apk`。安装到手机后打开 **Toy Browser**，主页 `https://toy.home/` 提供 Wikipedia（含中文 CJK 页面）、GitHub、MDN、Bing、example.com、neverssl（HTTP 对照）等一键实测入口，以及本机 JS 计数 + LCA 增量样式 + 脏矩形重绘按钮。
-4. 若某站点无法打开，点右上角 **「⋮」→「加载 / TLS 诊断日志」**，可查看每一跳的 HTTP 状态、重定向链及 TLS 协议 / 加密套件 / SNI / 证书 CN / SAN / 验证错误。
-5. Release 签名（可选）：`cp release.properties.example release.properties` 并填入本机 keystore 路径与密码后执行 `./gradlew :app:assembleRelease`。切勿提交 `release.properties` 或 `*.keystore` / `*.jks`。
+5. 若某站点无法打开，点右上角 **「⋮」→「加载 / TLS 诊断日志」**，可查看每一跳的 HTTP 状态、重定向链及 TLS 协议 / 加密套件 / SNI / 证书 CN / SAN / 验证错误。
+6. Release 签名（可选）：`cp release.properties.example release.properties` 并填入本机 keystore 路径与密码后执行 `./gradlew :app:assembleRelease`。切勿提交 `release.properties` 或 `*.keystore` / `*.jks`。
 
-> **关于 `com/example/cn/ui/`（Gallery/Home/SlideshowFragment）报错**：Git 分支中**不存在**这些文件。若全新下载后磁盘上仍出现它们（并伴随 `:app:processDebugNavigationResources`），说明 Code on the Go 在该目录执行了「新建项目（Navigation Drawer 模板）」脚手架。请**先在文件管理器/终端完整解压 ZIP**，再在 IDE 中选择 **Open（打开已有项目）** 指向解压目录，不要对同一路径执行 New Project；若已生成模板文件，直接删除 `app/src/main/java/com/example/cn/ui/` 即可。
+> **关于 IDE 模板残留（`com/example/cn/ui/`、`res/layout/activity_main.xml` 等）**：这些文件不在 Git 仓库中，由 Code on the Go 的「新建项目（Navigation Drawer）」向导写入目录。`app/build.gradle.kts` 已会在每次构建配置阶段自动删除这些已知模板路径，无需手动清理。
 
 > **关于沙箱内的 Gradle/APK 打包**：当前云端验证沙箱仅放行 `github.com` / `pypi.org` / `registry.npmjs.org` 等域名，且无本地 JDK/Gradle 缓存，无法访问 `services.gradle.org` 与 `dl.google.com` 下载 Gradle 发行版与 AGP，因此最终 APK 组装需在 Code on the Go / Android Studio 本机执行。在此之前，C++ 原生库（3 个 ABI）、JNI 符号闭合、全部 Java 源码（真实 `javac` + Android 36 `android.jar`）与全部 XML 资源均已在沙箱内用真实工具链逐一编译/解析通过（详见下表）。
 
