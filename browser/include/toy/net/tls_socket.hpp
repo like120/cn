@@ -68,6 +68,13 @@ public:
     // `host` may be a DNS name, IPv4 literal, or bracketed/unbracketed IPv6 literal.
     bool handshake(int fd, std::string_view host, const TlsConfig& config,
                    std::chrono::steady_clock::time_point deadline, std::string& err);
+#if defined(__ANDROID__)
+    // Android backend: connects TCP + performs TLS 1.2+ handshake via the OS Conscrypt
+    // SSLSocket (which owns its java.net.Socket rather than a caller-supplied POSIX fd).
+    bool connect_and_handshake(std::string_view host, uint16_t port, uint32_t connect_timeout_ms,
+                               const TlsConfig& config,
+                               std::chrono::steady_clock::time_point deadline, std::string& err);
+#endif
 
     bool valid() const;
     const TlsHandshakeInfo& info() const;
@@ -90,5 +97,13 @@ private:
 
 // Runtime OpenSSL version banner, e.g. "OpenSSL 3.0.20 7 Apr 2026".
 std::string runtime_openssl_version();
+
+// Registers the hosting JVM (from JNI_OnLoad) and the JNI TLS bridge class (slash-separated,
+// default "com/example/cn/ToyTlsSocket"). No-op on non-Android platforms.
+void set_android_tls_vm(void* java_vm);
+void set_android_tls_bridge_class(std::string_view jni_class_name);
+
+// Internal platform hook used by TlsHandshakeInfo::summary().
+const char* tls_verify_error_name(long verify_result);
 
 }  // namespace toy::net

@@ -169,7 +169,7 @@ struct Lowerer {
             return {};
         }
         if (e->kind == NodeKind::kAwait) {
-            return {emit_await(e->a, [this, finish, line](Node* v) { return finish(v); }, line)};
+            return {emit_await(e->a, [finish](Node* v) { return finish(v); }, line)};
         }
         // Logical / conditional: branch so awaited RHS is only evaluated when reached.
         if (e->kind == NodeKind::kConditional) {
@@ -632,7 +632,7 @@ struct Lowerer {
                 }, line);
             case NodeKind::kReturn: {
                 if (contains_await(s->a)) {
-                    return anf(s->a, [this, s, line](Node* v) {
+                    return anf(s->a, [this, line](Node* v) {
                         Node* r = mk(NodeKind::kReturn, line);
                         r->a = v;
                         return std::vector<Node*>{lower_abrupt(r)};

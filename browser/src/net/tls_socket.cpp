@@ -1,5 +1,7 @@
 #include "toy/net/tls_socket.hpp"
 
+#if !defined(__ANDROID__)
+
 #include <arpa/inet.h>
 #include <unistd.h>
 
@@ -127,42 +129,7 @@ void capture_certificate(const X509* cert, TlsHandshakeInfo& info) {
     detail::general_names_free(names);
 }
 
-void join_names(std::ostream& os, const std::vector<std::string>& names, size_t max_show = 6) {
-    const size_t show = std::min(names.size(), max_show);
-    for (size_t i = 0; i < show; ++i) {
-        if (i) os << ",";
-        os << names[i];
-    }
-    if (names.size() > show) os << ",...(+" << (names.size() - show) << ")";
-}
-
 }  // namespace
-
-std::string TlsHandshakeInfo::summary() const {
-    std::ostringstream os;
-    os << (protocol_version.empty() ? "TLS(unnegotiated)" : protocol_version);
-    os << " cipher=" << (cipher_suite.empty() ? "-" : cipher_suite);
-    os << " host=" << (host.empty() ? "-" : host);
-    os << " sni=" << (sni_host.empty() ? "none" : sni_host);
-    os << " verified=" << (verified ? "yes" : "no");
-    if (!peer_subject_cn.empty()) os << " CN=" << peer_subject_cn;
-    if (!peer_issuer_cn.empty()) os << " issuer=" << peer_issuer_cn;
-    if (!peer_dns_names.empty() || !peer_ip_addresses.empty()) {
-        os << " SAN=[";
-        join_names(os, peer_dns_names);
-        if (!peer_dns_names.empty() && !peer_ip_addresses.empty()) os << ",";
-        join_names(os, peer_ip_addresses);
-        os << "]";
-    }
-    if (verify_result != X509_V_OK) {
-        os << " verify_err=\"" << X509_verify_cert_error_string(verify_result) << "\" ("
-           << verify_result << ")";
-    }
-    os << " " << handshake_ms << "ms";
-    if (unclean_eof) os << " unclean-eof";
-    if (!error.empty()) os << " error=\"" << error << "\"";
-    return os.str();
-}
 
 struct TlsSocket::Impl {
     int fd = -1;
@@ -262,6 +229,11 @@ struct TlsSocket::Impl {
         return msg;
     }
 };
+
+const char* tls_verify_error_name(long verify_result) {
+    const char* s = X509_verify_cert_error_string(verify_result);
+    return s ? s : "unknown";
+}
 
 TlsSocket::TlsSocket() : impl_(std::make_unique<Impl>()) {}
 TlsSocket::~TlsSocket() = default;
@@ -499,3 +471,5 @@ void TlsSocket::close() noexcept {
 }
 
 }  // namespace toy::net
+
+#endif  // !defined(__ANDROID__)

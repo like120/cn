@@ -1,0 +1,6 @@
+# Copy this file to release.properties and fill in your own signing credentials.
+# release.properties and *.keystore are git-ignored and must NOT be committed.
+storeFile=release.keystore
+storePassword=your_store_password
+keyAlias=your_key_alias
+keyPassword=your_key_password

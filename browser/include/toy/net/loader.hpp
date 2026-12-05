@@ -41,6 +41,10 @@ struct LoadOptions {
     int max_redirects = 5;
     size_t max_body_bytes = 16u * 1024u * 1024u;
     size_t max_header_bytes = 64u * 1024u;
+    // Optional HTTP User-Agent / Accept-Language overrides (CR/LF stripped on send).
+    // Empty User-Agent keeps the engine default "ToyBrowser/0.10 (+cpp20)".
+    std::string user_agent;
+    std::string accept_language;
     bool allow_file = true;
     bool allow_http = true;
     bool allow_https = true;

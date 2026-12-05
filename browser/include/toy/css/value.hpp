@@ -72,12 +72,16 @@ struct CssValue;
 struct ListValue {
     std::vector<CssValue> items;
     bool comma_separated = false;
+    // Declared before CssValue so std::variant's operator== is reachable at the point of
+    // instantiation under both libstdc++ and LLVM libc++ (defined after CssValue below).
+    bool operator==(const ListValue& other) const;
 };
 
 struct FunctionValue {
     std::string name;            // e.g. "calc", "var", "url" (unknown funcs preserved)
     std::vector<CssValue> args;  // reserved for parsed args
     std::string raw_text;        // raw inner source (used by url() and fallback)
+    bool operator==(const FunctionValue& other) const;
 };
 
 // Recursive sum type wrapping std::variant with zero heap indirection.
@@ -94,11 +98,11 @@ struct CssValue {
     bool operator==(const CssValue&) const = default;
 };
 
-inline bool operator==(const ListValue& a, const ListValue& b) {
-    return a.comma_separated == b.comma_separated && a.items == b.items;
+inline bool ListValue::operator==(const ListValue& b) const {
+    return comma_separated == b.comma_separated && items == b.items;
 }
-inline bool operator==(const FunctionValue& a, const FunctionValue& b) {
-    return a.name == b.name && a.raw_text == b.raw_text && a.args == b.args;
+inline bool FunctionValue::operator==(const FunctionValue& b) const {
+    return name == b.name && raw_text == b.raw_text && args == b.args;
 }
 
 template <typename T>

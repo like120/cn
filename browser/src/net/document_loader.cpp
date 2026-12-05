@@ -1,6 +1,7 @@
 #include "toy/net/document_loader.hpp"
 
 #include <algorithm>
+#include <unordered_map>
 #include <utility>
 
 #include "toy/html/parser.hpp"
@@ -193,6 +194,10 @@ void DocumentLoader::populate_from_html(std::string_view html_bytes, const Url& 
             }
         }
 
+        // Fetch each distinct stylesheet URL at most once per document (real sites such as
+        // GitHub repeat identical <link> tags across turbo frames), while still appending an
+        // ExternalSheet at every DOM position so cascade order stays identical.
+        std::unordered_map<std::string, FetchResult> link_fetch_cache;
         for (dom::NodeId id : page.document.descendants(page.document.root(), true)) {
             const std::string_view tag = page.document.tag_name(id);
             if (tag == "link") {
@@ -209,9 +214,14 @@ void DocumentLoader::populate_from_html(std::string_view html_bytes, const Url& 
                     page.log.push_back("css: stylesheet budget exhausted at <link>");
                     break;
                 }
-                ++sheets_loaded_;
-                FetchResult css_res = loader_.fetch(*target);
-                append_tls_log(css_res, page.log, "css");
+                const std::string cache_key = target->without_fragment();
+                auto [cache_it, inserted] = link_fetch_cache.try_emplace(cache_key);
+                if (inserted) {
+                    ++sheets_loaded_;
+                    cache_it->second = loader_.fetch(*target);
+                    append_tls_log(cache_it->second, page.log, "css");
+                }
+                const FetchResult& css_res = cache_it->second;
                 if (!css_res.ok) {
                     page.log.push_back("css: <link> failed " + target->without_fragment() + " (" +
                                        css_res.error + ")");

@@ -1,0 +1,7 @@
+{
+  global:
+    JNI_OnLoad;
+    Java_com_example_cn_ToyEngine_*;
+  local:
+    *;
+};

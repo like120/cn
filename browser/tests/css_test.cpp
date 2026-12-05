@@ -1,9 +1,16 @@
+#include <bit>
+#include <charconv>
+#include <cmath>
+#include <cstdint>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 #include "test_framework.hpp"
 #include "toy/css/parser.hpp"
+#include "toy/css/tokenizer.hpp"
+#include "toy/util/number.hpp"
 
 using namespace toy::css;
 
@@ -284,4 +291,74 @@ TEST_CASE("css: every prefix of a stylesheet parses without crashing") {
         (void)collect_active_rules(sheet, 0, 800, 600);
     }
     CHECK(true);
+}
+
+TEST_CASE("css: CSS number conversion is bit-identical to std::from_chars (incl. NDK strtod_l path)") {
+    // Desktop libstdc++ provides the std::from_chars oracle. The engine path routes through
+    // util::parse_css_number_exact: std::from_chars normally, or the strtod_l("C") path when
+    // built with Android NDK <= r27 / -DTOY_FORCE_FALLBACK_FROM_CHARS=1.
+    auto oracle_bits = [](std::string_view lit) -> uint64_t {
+        if (!lit.empty() && lit.front() == '+') lit.remove_prefix(1);
+        double v = 0.0;
+        const auto [ptr, ec] = std::from_chars(lit.data(), lit.data() + lit.size(), v);
+        if (ec != std::errc{} || ptr != lit.data() + lit.size() || !std::isfinite(v)) v = 0.0;
+        return std::bit_cast<uint64_t>(v);
+    };
+    auto engine_bits = [](std::string_view lit) -> uint64_t {
+        double direct = -123.0;
+        const bool ok = toy::util::parse_css_number_exact(
+            (!lit.empty() && lit.front() == '+') ? lit.substr(1) : lit, direct);
+        if (!ok) direct = 0.0;
+        CssTokenizer tz(lit);
+        const CssToken tok = tz.next();
+        CHECK(tok.kind == CssTokenKind::kNumber);
+        CHECK_EQ(std::bit_cast<uint64_t>(direct), std::bit_cast<uint64_t>(tok.number));
+        return std::bit_cast<uint64_t>(tok.number);
+    };
+
+    const std::vector<std::string> edge = {
+        "0", "-0", "+0", "0.0", "-0.000", "1", "-1", "+1.5", ".5", "-.25", "0.1", "0.2", "0.3",
+        "3.14159265358979323846264338327950288", "1e0", "1E+10", "1e-10",
+        "1234567890123456789012345", "9007199254740991", "9007199254740993", "9007199254740995",
+        "1e308", "1.7976931348623157e308", "1.7976931348623158e308", "1.7976931348623159e308",
+        "1e309", "-1e309", "2.2250738585072014e-308", "2.2250738585072011e-308",
+        "4.9406564584124654e-324", "2.4703282292062327e-324", "2.4703282292062328e-324",
+        "1e-323", "1e-320", "-1e-320", "1e-324", "-1e-324", "1e-400", "-1e-400", "0e-400",
+        "-0e-400", "0e400", "-0e400", "0.000000000000000000000000000000000001",
+    };
+    for (const auto& lit : edge) {
+        CHECK_EQ(engine_bits(lit), oracle_bits(lit));
+    }
+
+    uint64_t state = 0x9E3779B97F4A7C15ULL;
+    auto next_u64 = [&]() {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        return state * 2685821657736338717ULL;
+    };
+    size_t mismatches = 0;
+    for (int iter = 0; iter < 4000; ++iter) {
+        std::string lit;
+        const uint64_t sign = next_u64() % 3;
+        if (sign == 1) lit.push_back('-');
+        else if (sign == 2) lit.push_back('+');
+        const int digits = 1 + static_cast<int>(next_u64() % 24);
+        const int dot = static_cast<int>(next_u64() % static_cast<uint64_t>(digits + 1));
+        for (int d = 0; d < digits; ++d) {
+            if (d == dot && dot > 0 && dot < digits) lit.push_back('.');
+            char c = static_cast<char>('0' + (next_u64() % 10));
+            if (d == 0 && dot != 0) c = static_cast<char>('1' + (next_u64() % 9));
+            lit.push_back(c);
+        }
+        if (dot == 0) lit.insert(lit.begin() + ((sign != 0) ? 1 : 0), '.');
+        if (next_u64() & 1) {
+            lit.push_back((next_u64() & 1) ? 'e' : 'E');
+            const int exp_val = static_cast<int>(next_u64() % 641) - 340;
+            if (exp_val >= 0 && (next_u64() & 1)) lit.push_back('+');
+            lit += std::to_string(exp_val);
+        }
+        if (engine_bits(lit) != oracle_bits(lit)) ++mismatches;
+    }
+    CHECK_EQ(mismatches, size_t{0});
 }

@@ -1,9 +1,11 @@
+#include <unistd.h>
 #include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <random>
 #include <set>
 #include <string>
@@ -519,4 +521,92 @@ TEST_CASE("paint: group opacity isolation, decoration does not cross inline-bloc
         }
     }
     CHECK(dark > 10);
+}
+
+TEST_CASE("paint: TTC multi-face loading keeps family names pure & filename as secondary alias") {
+    namespace fs = std::filesystem;
+    const auto sans_raw = load_raw_file("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf");
+    const auto mono_raw = load_raw_file("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf");
+    CHECK(!sans_raw.empty() && !mono_raw.empty());
+    if (sans_raw.empty() || mono_raw.empty()) return;
+
+    auto put_be32 = [](std::vector<uint8_t>& v, size_t off, uint32_t val) {
+        v[off] = static_cast<uint8_t>(val >> 24);
+        v[off + 1] = static_cast<uint8_t>(val >> 16);
+        v[off + 2] = static_cast<uint8_t>(val >> 8);
+        v[off + 3] = static_cast<uint8_t>(val);
+    };
+    // Pack two standalone TTFs into one valid TTC v1: each face's sfnt directory sits at the
+    // face's base offset, and every table record's file-absolute offset is shifted by that base.
+    std::vector<uint8_t> ttc(20, 0);  // 'ttcf', ver 1.0, numFonts=2, dirOffsets[2]
+    ttc[0] = 't'; ttc[1] = 't'; ttc[2] = 'c'; ttc[3] = 'f';
+    put_be32(ttc, 4, 0x00010000u);
+    put_be32(ttc, 8, 2u);
+    for (size_t idx = 0; idx < 2; ++idx) {
+        const std::vector<uint8_t>& src = idx == 0 ? sans_raw : mono_raw;
+        const uint32_t base = static_cast<uint32_t>(ttc.size());
+        put_be32(ttc, 12 + idx * 4, base);
+        std::vector<uint8_t> face = src;
+        const uint16_t num_tables = static_cast<uint16_t>((face[4] << 8) | face[5]);
+        for (uint16_t t = 0; t < num_tables; ++t) {
+            const size_t rec = 12 + static_cast<size_t>(t) * 16;
+            put_be32(face, rec + 8, be32(face.data() + rec + 8) + base);
+        }
+        ttc.insert(ttc.end(), face.begin(), face.end());
+        while (ttc.size() % 4 != 0) ttc.push_back(0);
+    }
+
+    auto faces = paint::TrueTypeFont::load_faces_from_memory(ttc, "MonospaceOnly.ttc");
+    CHECK_EQ(faces.size(), size_t{2});
+    if (faces.size() != 2) return;
+    CHECK_EQ(faces[0]->name(), "DejaVu Sans");          // no "(MonospaceOnly.ttc#0)" pollution
+    CHECK_EQ(faces[0]->file_alias(), "MonospaceOnly.ttc#0");
+    CHECK(!faces[0]->is_monospace());
+    CHECK_EQ(faces[1]->name(), "DejaVu Sans Mono");
+    CHECK_EQ(faces[1]->file_alias(), "MonospaceOnly.ttc#1");
+    CHECK(faces[1]->is_monospace());
+    CHECK(faces[0]->glyph_index('A') != 0);
+    CHECK(faces[1]->glyph_index('A') != 0);
+
+    const auto dir = fs::temp_directory_path() /
+                     ("toy_ttc_test_" + std::to_string(::getpid()));
+    fs::create_directories(dir);
+    const auto ttc_path = dir / "MonospaceOnly.ttc";
+    {
+        std::ofstream ofs(ttc_path, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(ttc.data()),
+                  static_cast<std::streamsize>(ttc.size()));
+    }
+    {
+        paint::FontManager fm({dir.string()});
+        CHECK_EQ(fm.loaded_font_count(), size_t{2});
+        auto sans_sel = fm.select(std::vector<std::string>{"DejaVu Sans"}, 400,
+                                  style::FontStyle::kNormal);
+        auto mono_sel = fm.select(std::vector<std::string>{"monospace"}, 400,
+                                  style::FontStyle::kNormal);
+        CHECK(sans_sel.font != nullptr);
+        CHECK(mono_sel.font != nullptr);
+        if (sans_sel.font && mono_sel.font) {
+            // Filename says "MonospaceOnly", yet generic/named family classification uses the
+            // OpenType family name: "DejaVu Sans" must still resolve to the proportional face.
+            CHECK_EQ(sans_sel.font->name(), "DejaVu Sans");
+            CHECK(!sans_sel.font->is_monospace());
+            CHECK(mono_sel.font->is_monospace());
+        }
+    }
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+
+    // Malformed / truncated TTC headers must fail cleanly without OOB reads.
+    CHECK(paint::TrueTypeFont::load_faces_from_memory({}).empty());
+    std::vector<uint8_t> bad_count(ttc.begin(), ttc.begin() + 20);
+    put_be32(bad_count, 8, 0xFFFFFFFFu);
+    put_be32(bad_count, 12, 0xFFFFFFFCu);
+    put_be32(bad_count, 16, 0xFFFFFFFCu);
+    CHECK(paint::TrueTypeFont::load_faces_from_memory(std::move(bad_count)).empty());
+    for (size_t cut : {size_t{4}, size_t{11}, size_t{15}, size_t{19}, size_t{64}}) {
+        std::vector<uint8_t> prefix(ttc.begin(), ttc.begin() + static_cast<std::ptrdiff_t>(cut));
+        auto partial = paint::TrueTypeFont::load_faces_from_memory(std::move(prefix), "cut.ttc");
+        CHECK(partial.empty());
+    }
 }

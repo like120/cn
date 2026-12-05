@@ -1,8 +1,6 @@
 #include "toy/css/tokenizer.hpp"
 
-#include <charconv>
-#include <cmath>
-
+#include "toy/util/number.hpp"
 #include "toy/util/string.hpp"
 
 namespace toy::css {
@@ -114,10 +112,7 @@ double CssTokenizer::consume_number(size_t& i, NumberType& type) {
     std::string_view repr(input_.data() + start, i - start);
     if (!repr.empty() && repr.front() == '+') repr.remove_prefix(1);  // from_chars rejects '+'
     double value = 0.0;
-    const auto [ptr, ec] = std::from_chars(repr.data(), repr.data() + repr.size(), value);
-    if (ec != std::errc{} || ptr != repr.data() + repr.size() || !std::isfinite(value)) {
-        return 0.0;
-    }
+    if (!util::parse_css_number_exact(repr, value)) return 0.0;
     return value;
 }
 

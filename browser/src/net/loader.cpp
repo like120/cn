@@ -11,6 +11,7 @@
 
 #include <fcntl.h>
 #include <netdb.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/types.h>
@@ -238,6 +239,15 @@ public:
         cfg.extra_ca_file = opts.ca_file;
         ok_ = tls_.handshake(fd, host, cfg, deadline, err_);
     }
+#if defined(__ANDROID__)
+    TlsTransport(std::string_view host, uint16_t port, const LoadOptions& opts,
+                 Clock::time_point deadline, std::vector<TlsHandshakeInfo>& tls_log)
+        : tls_log_(tls_log) {
+        TlsConfig cfg;
+        cfg.extra_ca_file = opts.ca_file;
+        ok_ = tls_.connect_and_handshake(host, port, opts.connect_timeout_ms, cfg, deadline, err_);
+    }
+#endif
     ~TlsTransport() override { tls_log_.push_back(tls_.info()); }
 
     bool ok() const { return ok_; }
@@ -260,8 +270,9 @@ private:
 
 size_t find_header_end(const std::vector<uint8_t>& buf, size_t start) {
     if (buf.size() < start + 4) return std::string::npos;
+    static constexpr std::string_view kHeaderTerm = "\r\n\r\n";
     const auto it = std::search(buf.begin() + static_cast<std::ptrdiff_t>(start), buf.end(),
-                                "\r\n\r\n", "\r\n\r\n" + 4);
+                                kHeaderTerm.begin(), kHeaderTerm.end());
     return it == buf.end() ? std::string::npos : static_cast<size_t>(it - buf.begin());
 }
 
@@ -524,10 +535,23 @@ FetchResult ResourceLoader::fetch_http(const Url& start_url) const {
 FetchResult ResourceLoader::http_single(const Url& url, std::vector<TlsHandshakeInfo>& tls_log) const {
     const auto total_deadline = Clock::now() + std::chrono::milliseconds(opts_.total_timeout_ms);
     std::string err;
+    std::unique_ptr<Transport> transport;
+#if defined(__ANDROID__)
+    if (url.scheme == "https") {
+        // Conscrypt SSLSocket owns both TCP connect and TLS on Android.
+        auto tls = std::make_unique<TlsTransport>(url.host, url.effective_port(), opts_,
+                                                  total_deadline, tls_log);
+        if (!tls->ok()) return make_error(url, tls->error());
+        transport = std::move(tls);
+    } else {
+        UniqueFd plain(connect_http_socket(url, opts_, total_deadline, err));
+        if (!plain) return make_error(url, err);
+        transport = std::make_unique<PlainTransport>(plain.fd);
+        plain.fd = -1;
+    }
+#else
     UniqueFd sock(connect_http_socket(url, opts_, total_deadline, err));
     if (!sock) return make_error(url, err);
-
-    std::unique_ptr<Transport> transport;
     if (url.scheme == "https") {
         auto tls = std::make_unique<TlsTransport>(sock.fd, url.host, opts_, total_deadline, tls_log);
         sock.fd = -1;  // ownership transferred unconditionally to TlsTransport
@@ -537,11 +561,26 @@ FetchResult ResourceLoader::http_single(const Url& url, std::vector<TlsHandshake
         transport = std::make_unique<PlainTransport>(sock.fd);
         sock.fd = -1;
     }
+#endif
+
+    auto sanitize_field = [](std::string_view v) -> std::string {
+        std::string out;
+        out.reserve(v.size());
+        for (char c : v) {
+            if (c != '\r' && c != '\n' && c != '\0') out.push_back(c);
+        }
+        return std::string(util::trim_ascii_whitespace(out));
+    };
+    const std::string ua = opts_.user_agent.empty()
+                               ? std::string("ToyBrowser/0.10 (+cpp20)")
+                               : std::string(sanitize_field(opts_.user_agent));
+    const std::string accept_lang = sanitize_field(opts_.accept_language);
 
     std::string req = "GET " + url.request_target() + " HTTP/1.1\r\n";
     req += "Host: " + url.host_header() + "\r\n";
-    req += "User-Agent: ToyBrowser/0.10 (+cpp20)\r\n";
-    req += "Accept: text/html,text/css;q=0.9,*/*;q=0.5\r\n";
+    req += "User-Agent: " + (ua.empty() ? std::string("ToyBrowser/0.10 (+cpp20)") : ua) + "\r\n";
+    req += "Accept: text/html,application/xhtml+xml,text/css;q=0.9,*/*;q=0.5\r\n";
+    if (!accept_lang.empty()) req += "Accept-Language: " + accept_lang + "\r\n";
     req += "Accept-Encoding: gzip, deflate, identity\r\n";
     req += "Connection: close\r\n\r\n";
     if (!transport->send_all(req, total_deadline, err)) return make_error(url, err);

@@ -4,7 +4,7 @@
 **HTML/CSS → 解析 → 样式计算 → 布局 → 绘制 → 软件光栅化 → PNG 像素缓冲**，并扩展本地/HTTP 资源加载、
 自研 JavaScript 解释器、DOM 绑定、事件循环与可交互标签页（前进/后退 + 坐标命中测试）。
 
-- 语言与工具链：C++20，仅依赖 C++ 标准库、POSIX Socket，以及 **Phase 10.1 起作为操作系统能力链接的系统 OpenSSL 3（`libssl`/`libcrypto`，用于 HTTPS）**；零第三方源码入库。
+- 语言与工具链：C++20，仅依赖 C++ 标准库、POSIX Socket，以及 **Phase 10.1 起作为操作系统能力链接的系统 OpenSSL 3（`libssl`/`libcrypto`，用于桌面/服务器 HTTPS）**；**Android（`__ANDROID__`）下不依赖 OpenSSL**，HTTPS 经 JNI 桥接至系统 Conscrypt `SSLSocket`（见文末 Phase 10.7）；零第三方源码入库。
 - 构建要求：`g++ >= 12`（支持 `-fsanitize=address,undefined`）、GNU Make、POSIX 系统、系统 `libssl.so.3`/`libcrypto.so.3` 与 CA 证书库（`ca-certificates`）。有 `libssl-dev` 时直接使用 `<openssl/*.h>`；仅有运行时 `.so.3` 无开发头文件时使用 `src/net/openssl_abi.hpp` 内核对齐 OpenSSL 3.0 ABI 的最小声明并链接 `-l:libssl.so.3 -l:libcrypto.so.3`。`tls:` 测试使用系统 `openssl` CLI 在临时目录生成一次性 EC P-256 测试 CA/证书（退出即删）。
 - 调试构建默认开启：`-Wall -Wextra -Wpedantic -Werror -D_GLIBCXX_ASSERTIONS -fsanitize=address,undefined`；`make RELEASE=1`（`-O3 -DNDEBUG`）同样在 `-Werror` 下零告警通过。
 
@@ -319,3 +319,57 @@ large 页存活 Tab 增量更新（10.5 `--runs=9` vs 10.6 6 轮交错 A/B min /
 | — 单节点光栅化（含差分） | 未单列（全帧，按同页 DL 折算 ~14.1 ms） | **0.976 ms** | 1.200 ms | **~14.4×**，仅重绘约 248×101 脏矩形 |
 | — ↳ 其中 `damage_diff` | — | 0.364 ms | 0.424 ms | 约 5.3 万项双哈希 LCP/LCS |
 | 100 次同值写入 + `render_ref` | 14.470 ms | **0.310 ms** | 0.374 ms | **46.7×**（0 样式构建，0 光栅化） |
+
+---
+
+## Phase 10.7 — 公网浏览加固与 Android（Code on the Go）集成
+
+在 Phase 1–10.6 之上，本轮把引擎从「本地文件 / 回环测试」推进到**真实公网 HTTP/HTTPS 浏览**，并完成 Android App（纯框架 Java UI + CMake/JNI）集成与多编译器、多 ABI 真实构建验证。
+
+### 公网加载与请求安全
+
+- **HTTP/1.1 + HTTPS**：支持 30x 重定向链（跨 scheme 跟随、`http`→`https` 升级、跳数上限与循环检测）、`Content-Length` / `chunked`（含 trailers）、`gzip` / `deflate` / `identity` 解压（复用自研 RFC 1951 INFLATE）、1xx 临时响应跳过、外链 `<link rel="stylesheet">` 与递归 `@import`（含循环/深度/预算保护）。
+- **TLS 安全不变量**：桌面走 OpenSSL 3（`SSL_VERIFY_PEER` + `SSL_set1_host`/`X509_VERIFY_PARAM_set1_ip_asc`，无通配符部分匹配，最低 TLS 1.2，禁压缩与不安全重协商，IP 字面量不发 SNI）；Android 走系统 Conscrypt `SSLSocket`（`setEndpointIdentificationAlgorithm("HTTPS")`，仅启用 TLS 1.2 / 1.3，系统默认 `X509TrustManager` 优先，显式提供额外 PEM 时回退 `TrustAnchor` + `PKIXParameters` + `CertPathValidator("PKIX")` 完整路径校验）。**两端均不存在「跳过证书/主机名校验」开关**。
+- **请求头定制与防注入**：`LoadOptions::{user_agent, accept_language}` 可注入移动端/桌面端 UA 与语言偏好（如 `zh-HK,zh;q=0.9,en;q=0.8`）；发送前剥离 `CR`/`LF`/`NUL` 并 trim，空 UA 回退 `ToyBrowser/0.10 (+cpp20)`，杜绝 CRLF 请求头注入；默认 `Accept: text/html,application/xhtml+xml,text/css;q=0.9,*/*;q=0.5`。
+- **`<link>` 每文档抓取去重且保序**：`DocumentLoader::populate_from_html` 以 `url.without_fragment()` 为键缓存 `FetchResult`，同一文档重复出现的 `<link>`（如 GitHub turbo-frame 重复样式表或仅 `#fragment` 不同）只发起一次网络请求，但仍在每个 DOM 位置追加 `ExternalSheet`，严格保持 CSS 层叠源顺序（`<link a> → <style> → <link a>` 中第二次 `a` 仍覆盖 `<style>`）。
+- **导航失败语义**：`Tab::navigate` 在 DNS/TLS/超时/协议错误时返回 `false`，保留当前页面与历史栈，并把具体原因（含逐跳 `TlsHandshakeInfo::summary()`：协议、加密套件、SNI、verify 结果、证书 CN/签发者/SAN、握手毫秒数）写入 `page_errors()` / `load_log()`；HTTP 非 2xx（如 404/500）按真实浏览器行为渲染响应体并在日志中标注状态码。
+
+### Android 平台适配
+
+- **TLS 传输分离**：`tls_socket.cpp` 仅在 `!__ANDROID__` 编译；公共的 `TlsHandshakeInfo::summary()` 拆入 `tls_info.cpp`；新增 `tls_socket_android.cpp`，通过 `JNI_OnLoad` 注册的 `JavaVM*` 调用 `com/example/cn/ToyTlsSocket`（`connect`/`write`/`read`/`close`/`providerDescription`）。Java 侧内置 RFC 2253 `CN=` 解析（处理引号与反斜杠转义），不使用 Android 缺失的 `javax.naming.ldap.*` 与 Java 9+ 才有的 `Provider.getVersionStr()`。
+- **NDK ≤ r27 浮点 `std::from_chars` 缺失修复（`include/toy/util/number.hpp`）**：Android NDK r25–r27 的 libc++ 18 未提供 `<__charconv/from_chars_floating_point.h>`。`parse_css_number_exact` 在完整标准库上继续调用 `std::from_chars`；在缺失它的 libc++（或定义 `TOY_FORCE_FALLBACK_FROM_CHARS=1`）上使用 **`strtod_l` + 一次性 `"C"` locale**：
+  - < 128 字符的数字使用栈缓冲，零堆分配、与 locale 无关、IEEE-754 round-to-nearest；
+  - 不用 `istringstream`/`num_get`（libc++ `num_get` 对任何 `ERANGE` 均置 `failbit`，会误杀合法非零 subnormal）；
+  - 上溢至 `inf` 与**非零尾数**下溢至 `±0.0` 按 `from_chars` 的 `result_out_of_range` 处理（`0e400` / `-0e-400` 仅看 `e/E` 前尾数，保留精确带符号零）。
+- **Android 字体（`.ttc` / CJK 回退）**：
+  - `TrueTypeFont::load_faces_from_{file,memory}` 支持 `.ttc` 多字面（最多 32 面，文件上限 96 MiB，表记录按 TTC 文件绝对偏移解析，所有字面共享同一份只读字节）；`FontManager` 默认扫描 `/system/fonts`、`/system/font`、`/product/fonts`、`/vendor/fonts`。
+  - `name` 表优先 Typographic Family（ID 16）回退 RIBBI Family（ID 1），Windows UTF-16BE 完整解码（含 surrogate pair，中文/非 ASCII 字族名不再被截空）。
+  - 纯字族名 `name()` 与文件名 `file_alias()` 分离：generic 分类（sans/serif/mono）与主匹配（+80）只用真实字族名，文件名仅作次级匹配（+40），避免 `MonospaceOnly.ttc`、`Roboto-Regular.ttf` 等文件名中的词污染分类；`script_fallback`（−40）同时参考字族名与文件名（`cjk`/`fallback`/`emoji`/`symbols`），保证拉丁文本优先 Roboto/Noto Sans，CJK 经 `select_for_codepoint` 精确回退。
+- **JNI 与 App 层（仓库根 `app/`）**：
+  - `app/src/main/cpp/toy_jni.cpp` 实现 `ToyEngine` 全部 21 个 native 方法 + `JNI_OnLoad`；进程级共享 `FontManager`；所有入口捕获 C++ 异常（绝不让异常穿越 JNI 边界导致 ART abort）；字符串经 `js::u16_to_utf8` / `js::utf8_to_u16`（带 U+FFFD 替换）走 `GetStringChars`/`NewString`，避免 Modified UTF-8 对 supplementary 字符（emoji）的截断。
+  - `nativeRender` 直接读取 `Tab::render_ref(false)` 的预乘 RGBA8，按行（尊重 `AndroidBitmapInfo::stride`）组装预乘 `0xAARRGGBB` `uint32_t` 写入 `AndroidBitmap_lockPixels`，无需 unpremultiply 且无红蓝通道互换；尺寸不符返回 `1` 由 Java 重建 Bitmap 重试。
+  - `app/src/main/cpp/toy_jni.map` version script + `--exclude-libs` + `-fvisibility=hidden` 将动态导出严格收敛为 **22 个符号**（`JNI_OnLoad` + 21 个 `Java_com_example_cn_ToyEngine_*`），连 `-frtti` 下 libc++ 模板的 `WEAK` typeinfo 也全部本地化（`tools/verify_android_so.py` 校验 `GLOBAL` + `WEAK` 0 泄漏）。
+  - App 使用纯 `android.*` 框架 UI（零 AndroidX / Material / Kotlin 依赖，绕开 Code on the Go 本地 Maven 版本强制 pin 冲突）：地址栏搜索/域名补全、前进/后退/刷新、「⋮」`PopupMenu`（引擎主页 / 1080px 桌面模式 / JS 开关 / 加载与 TLS 诊断日志 / 整页 PNG 导出 / 引擎与证书信息）、错误重试面板、底部实时遥测栏；专用 `HandlerThread` 串行执行所有引擎调用并合并高频滚动渲染。
+
+### 本轮真实构建与验证记录
+
+| 验证项 | 工具链 / 配置 | 结果 |
+| --- | --- | --- |
+| 单元测试（桌面 GCC Debug） | `g++` `-O1 -g -D_GLIBCXX_ASSERTIONS -fsanitize=address,undefined -Werror` | **139 passed / 0 failed / 17,156 assertions** |
+| 单元测试（强制 NDK `strtod_l` 路径） | 同上 + `-DTOY_FORCE_FALLBACK_FROM_CHARS=1` | **139 passed / 0 failed / 17,156 assertions**（4,000 组随机十进制 + subnormal/溢出/`±0` 边界与 `from_chars` `bit_cast<uint64_t>` 逐位一致） |
+| 单元测试（桌面 Clang + libc++） | Clang/libc++（LLVM 21）ASan + UBSan `-Werror` | **139 passed / 0 failed / 17,156 assertions** |
+| Release bit-exact（默认 & `strtod_l` 路径） | `-O3 -DNDEBUG` + `tools/verify_bench.py` | small/medium/large `pixel_crc32` 与 `layout_hash` **ALL EXACT**（`0x8033f29e` / `0xa00510af` / `0xaa77f257` 等全部不变）；`make RELEASE=1 demos` rc=0 |
+| Android CMake 原生库（3 ABI） | 真实 CMake + Ninja + NDK r27 官方 `android.toolchain.cmake`，API 26，`c++_static`，`-Werror` | **`arm64-v8a` / `armeabi-v7a` / `x86_64` 各 40 TU 编译 + 链接全部 0 警告 0 错误**（arm64 strip 后约 **2.2 MB**） |
+| Android ELF / JNI 符号闭合 | `python3 tools/verify_android_so.py` | 3 ABI 均 **22 个精确导出、0 C++ 符号泄漏（含 WEAK）**；126 / 126 / 129 个 UND 符号 **100% 由 API 26 系统库提供** |
+| Android Java 编译 | 真实 OpenJDK `javac` + Android 36 `android.jar` API | `MainActivity` / `BrowserView` / `ToyEngine` / `ToyTlsSocket` **0 errors / 0 warnings** |
+| 真实公网抓取渲染 | `./build/release/toy-browser render-url` | `https://pypi.org/` TLS 1.3 验证通过 + 3 个外链 CSS 实时加载渲染；`http://github.com/` 301→HTTPS 200；`https://github.com/` 200（539 KB HTML） |
+
+复验 Android `.so`（NDK 构建产物生成后）：
+
+```bash
+SYS="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/26"
+python3 tools/verify_android_so.py \
+  --so ../app/build/intermediates/cmake/debug/obj/arm64-v8a/libtoybrowser.so \
+  --java ../app/src/main/java/com/example/cn/ToyEngine.java \
+  --sys-lib-dir "$SYS"
+```

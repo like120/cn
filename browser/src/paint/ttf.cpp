@@ -293,41 +293,75 @@ std::string family_from_name(std::string_view lower_name) {
 
 }  // namespace
 
-std::shared_ptr<TrueTypeFont> TrueTypeFont::load_from_file(const std::string& path) {
+std::vector<std::shared_ptr<TrueTypeFont>> TrueTypeFont::load_faces_from_file(
+    const std::string& path) {
     FILE* fp = std::fopen(path.c_str(), "rb");
-    if (!fp) return nullptr;
+    if (!fp) return {};
     std::vector<uint8_t> bytes;
     std::array<uint8_t, 16384> buf{};
     size_t n = 0;
     while ((n = std::fread(buf.data(), 1, buf.size(), fp)) > 0) {
-        if (bytes.size() + n > 64u * 1024u * 1024u) {
+        if (bytes.size() + n > 96u * 1024u * 1024u) {  // Noto CJK TTCs are ~20-40 MB
             std::fclose(fp);
-            return nullptr;
+            return {};
         }
         bytes.insert(bytes.end(), buf.data(), buf.data() + n);
     }
     std::fclose(fp);
     const std::string fname = std::filesystem::path(path).filename().string();
-    return load_from_memory(std::move(bytes), fname);
+    return load_faces_from_memory(std::move(bytes), fname);
+}
+
+std::shared_ptr<TrueTypeFont> TrueTypeFont::load_from_file(const std::string& path) {
+    auto faces = load_faces_from_file(path);
+    return faces.empty() ? nullptr : faces.front();
 }
 
 std::shared_ptr<TrueTypeFont> TrueTypeFont::load_from_memory(std::vector<uint8_t> bytes,
                                                              const std::string& debug_name) {
-    auto font = std::make_shared<TrueTypeFont>();
-    font->name_ = debug_name;
-    font->data_ = std::make_shared<const std::vector<uint8_t>>(std::move(bytes));
-    if (!font->parse()) return nullptr;
-    return font;
+    auto faces = load_faces_from_memory(std::move(bytes), debug_name);
+    return faces.empty() ? nullptr : faces.front();
 }
 
-bool TrueTypeFont::parse() {
+std::vector<std::shared_ptr<TrueTypeFont>> TrueTypeFont::load_faces_from_memory(
+    std::vector<uint8_t> bytes, const std::string& debug_name) {
+    std::vector<std::shared_ptr<TrueTypeFont>> out;
+    auto data = std::make_shared<const std::vector<uint8_t>>(std::move(bytes));
+    if (data->size() < 12) return out;
+    std::vector<size_t> dirs;
+    if (rd_u32(*data, 0) == 0x74746366u) {  // 'ttcf' TrueType Collection
+        if (data->size() < 16) return out;
+        const uint32_t count = std::min<uint32_t>(rd_u32(*data, 8), 32);
+        for (uint32_t i = 0; i < count; ++i) {
+            const size_t rec = 12ULL + static_cast<size_t>(i) * 4ULL;
+            if (rec + 4 > data->size()) break;
+            // TTC table-record offsets are absolute from the start of the collection file.
+            dirs.push_back(rd_u32(*data, rec));
+        }
+    } else {
+        dirs.push_back(0);
+    }
+    for (size_t i = 0; i < dirs.size(); ++i) {
+        auto font = std::make_shared<TrueTypeFont>();
+        font->data_ = data;
+        if (!font->parse(dirs[i])) continue;
+        std::string suffix = debug_name;
+        if (dirs.size() > 1) suffix += "#" + std::to_string(i);
+        font->file_alias_ = suffix;
+        if (font->name_.empty()) font->name_ = suffix;
+        out.push_back(std::move(font));
+    }
+    return out;
+}
+
+bool TrueTypeFont::parse(size_t directory_offset) {
     if (!data_) return false;
     const std::span<const uint8_t> d(*data_);
-    if (d.size() < 12) return false;
-    const uint32_t tag = rd_u32(d, 0);
+    if (directory_offset > d.size() || d.size() - directory_offset < 12) return false;
+    const uint32_t tag = rd_u32(d, directory_offset);
     if (tag != 0x00010000u && tag != 0x74727565u) return false;  // TTF outlines only ('OTTO' CFF unsupported)
-    const uint16_t num_tables = rd_u16(d, 4);
-    if (12ULL + static_cast<uint64_t>(num_tables) * 16ULL > d.size()) return false;
+    const uint16_t num_tables = rd_u16(d, directory_offset + 4);
+    if (directory_offset + 12ULL + static_cast<uint64_t>(num_tables) * 16ULL > d.size()) return false;
 
     struct Tbl {
         uint32_t off = 0, len = 0;
@@ -339,7 +373,7 @@ bool TrueTypeFont::parse() {
                               (static_cast<uint32_t>(key[1]) << 16) |
                               (static_cast<uint32_t>(key[2]) << 8) | static_cast<uint32_t>(key[3]);
         for (uint16_t i = 0; i < num_tables; ++i) {
-            const size_t rec = 12 + static_cast<size_t>(i) * 16;
+            const size_t rec = directory_offset + 12 + static_cast<size_t>(i) * 16;
             if (rd_u32(d, rec) == want) {
                 const uint32_t off = rd_u32(d, rec + 8);
                 const uint32_t len = rd_u32(d, rec + 12);
@@ -457,24 +491,46 @@ bool TrueTypeFont::parse() {
         }
     }
 
-    if (name.present && name_.empty()) {
+    if (name.present && name.len >= 6 && name_.empty()) {
         const uint16_t count = rd_u16(d, name.off + 2);
         const uint16_t str_off = rd_u16(d, name.off + 4);
-        for (uint16_t i = 0; i < count; ++i) {
-            const size_t rec = static_cast<size_t>(name.off) + 6 + static_cast<size_t>(i) * 12;
-            if (rec + 12 > d.size()) break;
-            if (rd_u16(d, rec + 6) == 1 && rd_u16(d, rec) == 3) {
-                const uint16_t slen = rd_u16(d, rec + 8);
-                const uint16_t soff = rd_u16(d, rec + 10);
-                const size_t s = static_cast<size_t>(name.off) + str_off + soff;
-                if (s + slen <= d.size()) {
-                    std::string utf8;
-                    for (uint16_t k = 0; k + 1 < slen; k += 2) {
-                        const uint32_t cp = rd_u16(d, s + k);
-                        if (cp < 0x80) utf8.push_back(static_cast<char>(cp));
+        // Prefer Typographic Family (ID 16) over legacy RIBBI Family (ID 1), Windows (platform 3,
+        // UTF-16BE) over Macintosh (platform 1). Decode full UTF-16BE (including surrogate pairs)
+        // so CJK / non-ASCII family names survive instead of being stripped to "".
+        for (uint16_t want_id : {uint16_t{16}, uint16_t{1}}) {
+            if (!name_.empty()) break;
+            for (uint16_t want_plat : {uint16_t{3}, uint16_t{1}}) {
+                if (!name_.empty()) break;
+                for (uint16_t i = 0; i < count; ++i) {
+                    const size_t rec = static_cast<size_t>(name.off) + 6 + static_cast<size_t>(i) * 12;
+                    if (rec + 12 > d.size()) break;
+                    if (rd_u16(d, rec + 6) == want_id && rd_u16(d, rec) == want_plat) {
+                        const uint16_t slen = rd_u16(d, rec + 8);
+                        const uint16_t soff = rd_u16(d, rec + 10);
+                        const size_t s = static_cast<size_t>(name.off) + str_off + soff;
+                        if (s <= d.size() && slen <= d.size() - s) {
+                            std::string utf8;
+                            if (want_plat == 3) {
+                                for (uint16_t k = 0; k + 1 < slen; k += 2) {
+                                    uint32_t cp = rd_u16(d, s + k);
+                                    if (cp >= 0xD800 && cp <= 0xDBFF && k + 3 < slen) {
+                                        const uint32_t lo = rd_u16(d, s + k + 2);
+                                        if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                                            cp = 0x10000u + ((cp - 0xD800u) << 10u) + (lo - 0xDC00u);
+                                            k += 2;
+                                        }
+                                    }
+                                    if (cp >= 0x20) util::append_utf8(utf8, cp);
+                                }
+                            } else {
+                                for (uint16_t k = 0; k < slen; ++k) {
+                                    if (d[s + k] >= 0x20) utf8.push_back(static_cast<char>(d[s + k]));
+                                }
+                            }
+                            if (!utf8.empty()) name_ = utf8;
+                            break;
+                        }
                     }
-                    if (!utf8.empty()) name_ = utf8 + " (" + name_ + ")";
-                    break;
                 }
             }
         }
@@ -715,9 +771,10 @@ FontOutline TrueTypeFont::glyph_outline(uint16_t gid) const {
 }
 
 FontManager::FontManager()
-    : FontManager({"/usr/share/fonts/truetype/dejavu", "/usr/share/fonts/truetype/liberation",
+    : FontManager({"/system/fonts", "/system/font", "/product/fonts", "/vendor/fonts",
+                   "/usr/share/fonts/truetype/dejavu", "/usr/share/fonts/truetype/liberation",
                    "/usr/share/fonts/truetype/noto", "/usr/share/fonts/opentype/noto",
-                   "/System/Library/Fonts", "C:\\Windows\\Fonts"}) {}
+                   "/usr/share/fonts", "/System/Library/Fonts", "C:\\Windows\\Fonts"}) {}
 
 FontManager::FontManager(std::vector<std::string> font_dirs) {
     for (auto& dir : font_dirs) load_directory(dir);
@@ -734,11 +791,13 @@ void FontManager::load_directory(const std::string& dir) {
     for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
         if (!entry.is_regular_file(ec)) continue;
         auto ext = util::to_ascii_lower(entry.path().extension().string());
-        if (ext == ".ttf") paths.push_back(entry.path());
+        if (ext == ".ttf" || ext == ".ttc") paths.push_back(entry.path());
     }
     std::sort(paths.begin(), paths.end());
     for (const auto& p : paths) {
-        if (auto f = TrueTypeFont::load_from_file(p.string())) faces_.push_back(std::move(f));
+        for (auto& f : TrueTypeFont::load_faces_from_file(p.string())) {
+            if (f) faces_.push_back(std::move(f));
+        }
     }
 }
 
@@ -753,7 +812,28 @@ void FontManager::ensure_meta() const {
             lower.find("helvetica") != std::string::npos) {
             fam = "sans-serif";
         }
-        meta_.push_back({std::move(lower), std::move(fam)});
+        const auto has_fallback_word = [](std::string_view s) {
+            return s.find("cjk") != std::string_view::npos ||
+                   s.find("fallback") != std::string_view::npos ||
+                   s.find("emoji") != std::string_view::npos ||
+                   s.find("symbols") != std::string_view::npos;
+        };
+        auto normalize = [](std::string_view s) {
+            std::string norm;
+            norm.reserve(s.size());
+            for (unsigned char c : s) {
+                if (c >= 'A' && c <= 'Z') c = static_cast<unsigned char>(c - 'A' + 'a');
+                if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c >= 0x80) {
+                    norm.push_back(static_cast<char>(c));
+                }
+            }
+            return norm;
+        };
+        std::string norm = normalize(lower);
+        std::string alias = normalize(util::to_ascii_lower(f->file_alias()));
+        const bool script_fb = has_fallback_word(lower) || has_fallback_word(alias);
+        meta_.push_back({std::move(lower), std::move(fam), std::move(norm), std::move(alias),
+                         script_fb});
     }
 }
 
@@ -779,6 +859,25 @@ FontFace FontManager::select(const std::vector<std::string>& families, int font_
     if (slot.hash == h && slot.face_count == faces_.size()) return slot.face;
 
     ensure_meta();
+    auto normalize_name = [](std::string_view v) {
+        std::string n;
+        n.reserve(v.size());
+        for (unsigned char c : v) {
+            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c >= 0x80) {
+                n.push_back(static_cast<char>(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c));
+            }
+        }
+        return n;
+    };
+    std::vector<std::string> named;
+    for (const auto& raw : families) {
+        const std::string fam = util::to_ascii_lower(raw);
+        if (fam != "serif" && fam != "sans-serif" && fam != "monospace" && fam != "system-ui" &&
+            fam != "-apple-system" && fam != "cursive" && fam != "fantasy") {
+            std::string n = normalize_name(raw);
+            if (!n.empty()) named.push_back(std::move(n));
+        }
+    }
     std::string generic = "sans-serif";
     for (const auto& raw : families) {
         const std::string fam = util::to_ascii_lower(raw);
@@ -803,6 +902,18 @@ FontFace FontManager::select(const std::vector<std::string>& families, int font_
         const auto& f = faces_[i];
         int score = 0;
         score += (meta_[i].family == generic) ? 100 : 0;
+        for (size_t k = 0; k < named.size(); ++k) {
+            if (meta_[i].norm_name.find(named[k]) != std::string::npos) {
+                score += 80 - static_cast<int>(std::min<size_t>(k, 20));
+                break;
+            }
+            if (!meta_[i].norm_alias.empty() &&
+                meta_[i].norm_alias.find(named[k]) != std::string::npos) {
+                score += 40 - static_cast<int>(std::min<size_t>(k, 20));
+                break;
+            }
+        }
+        if (meta_[i].script_fallback) score -= 40;  // keep Roboto/Noto Sans for Latin; CJK via fallback
         if (f->is_monospace() && generic == "monospace") score += 20;
         score += (f->is_bold() == want_bold) ? 30 : 0;
         score += (f->is_italic() == want_italic) ? 20 : 0;

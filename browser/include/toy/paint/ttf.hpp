@@ -29,11 +29,19 @@ public:
     TrueTypeFont() = default;
 
     static std::shared_ptr<TrueTypeFont> load_from_file(const std::string& path);
+    static std::vector<std::shared_ptr<TrueTypeFont>> load_faces_from_file(const std::string& path);
     static std::shared_ptr<TrueTypeFont> load_from_memory(std::vector<uint8_t> bytes,
                                                           const std::string& debug_name = "");
+    // Loads every TrueType-outlined face in a .ttf (1 face) or .ttc collection (N faces)
+    // while sharing a single copy of the file bytes across faces.
+    static std::vector<std::shared_ptr<TrueTypeFont>> load_faces_from_memory(
+        std::vector<uint8_t> bytes, const std::string& debug_name = "");
 
     bool valid() const { return valid_; }
     const std::string& name() const { return name_; }
+    // File stem (+ "#faceIndex" for collections), kept separate from the OpenType family name
+    // so filename words like "sans"/"regular" never pollute generic family classification.
+    const std::string& file_alias() const { return file_alias_; }
     uint16_t units_per_em() const { return units_per_em_; }
     bool is_bold() const { return bold_; }
     bool is_italic() const { return italic_; }
@@ -63,10 +71,11 @@ public:
     FontOutline glyph_outline(uint16_t glyph_id) const;
 
 private:
-    bool parse();
+    bool parse(size_t directory_offset = 0);
 
     std::shared_ptr<const std::vector<uint8_t>> data_;
     std::string name_;
+    std::string file_alias_;
     bool valid_ = false;
     bool bold_ = false;
     bool italic_ = false;
@@ -130,6 +139,9 @@ private:
     struct FaceMeta {
         std::string lower_name;
         std::string family;
+        std::string norm_name;     // alphanumeric-only lowercase (for named family matching)
+        std::string norm_alias;    // normalized filename stem (secondary alias only)
+        bool script_fallback = false;  // CJK / emoji / symbol fallback face
     };
     void ensure_meta() const;
 

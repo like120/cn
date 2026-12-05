@@ -611,3 +611,88 @@ TEST_CASE("net: URL & header prefix fuzz stay crash-free") {
         CHECK(!net::gunzip(std::span<const uint8_t>(gz.data(), i), 100).has_value());
     }
 }
+
+TEST_CASE("net: User-Agent / Accept-Language overrides & CR/LF header-injection sanitization") {
+    LoopbackServer srv;
+    CHECK(srv.valid());
+    if (!srv.valid()) return;
+    srv.routes["/"] = Route{http200("<html><body>ok</body></html>")};
+
+    {
+        net::ResourceLoader def{fast_net_opts()};
+        auto res = def.fetch(srv.url("/"));
+        CHECK(res.ok);
+        CHECK(srv.last_request.find("User-Agent: ToyBrowser/0.10 (+cpp20)\r\n") !=
+              std::string::npos);
+        CHECK(srv.last_request.find("Accept: text/html,application/xhtml+xml,text/css;q=0.9,*/*;q=0.5\r\n") !=
+              std::string::npos);
+        CHECK(srv.last_request.find("Accept-Language:") == std::string::npos);
+    }
+    {
+        auto opts = fast_net_opts();
+        opts.user_agent = "  Mozilla/5.0 (Linux; Android 14) ToyBrowser/1.0 \r\nX-Injected: evil\r\n";
+        opts.accept_language = " zh-HK,zh;q=0.9,en;q=0.8\r\nX-Evil-Lang: 1\0 ";
+        net::ResourceLoader custom{opts};
+        auto res = custom.fetch(srv.url("/"));
+        CHECK(res.ok);
+        const std::string& req = srv.last_request;
+        CHECK(req.find("User-Agent: Mozilla/5.0 (Linux; Android 14) ToyBrowser/1.0 X-Injected: evil\r\n") !=
+              std::string::npos);
+        CHECK(req.find("Accept-Language: zh-HK,zh;q=0.9,en;q=0.8X-Evil-Lang: 1\r\n") !=
+              std::string::npos);
+        // CR/LF/NUL stripping must never create a new header line:
+        // request-line + Host + User-Agent + Accept + Accept-Language + Accept-Encoding + Connection = 7 lines.
+        const size_t hdr_end = req.find("\r\n\r\n");
+        CHECK(hdr_end != std::string::npos);
+        size_t lines = 0;
+        for (size_t p = 0; p < hdr_end;) {
+            ++lines;
+            const size_t next = req.find("\r\n", p);
+            if (next == std::string::npos || next > hdr_end) break;
+            p = next + 2;
+        }
+        CHECK_EQ(lines, size_t{7});
+        CHECK(req.find("\r\nX-Injected:") == std::string::npos);
+        CHECK(req.find("\r\nX-Evil-Lang:") == std::string::npos);
+    }
+    {
+        auto opts = fast_net_opts();
+        opts.user_agent = "\r\n\0 ";
+        opts.accept_language = "\r\n";
+        net::ResourceLoader blank{opts};
+        auto res = blank.fetch(srv.url("/"));
+        CHECK(res.ok);
+        CHECK(srv.last_request.find("User-Agent: ToyBrowser/0.10 (+cpp20)\r\n") !=
+              std::string::npos);
+        CHECK(srv.last_request.find("Accept-Language:") == std::string::npos);
+    }
+}
+
+TEST_CASE("net: repeated <link> fetches are deduplicated across fragments without changing cascade order") {
+    LoopbackServer srv;
+    CHECK(srv.valid());
+    if (!srv.valid()) return;
+    srv.routes["/"] = Route{http200(R"HTML(<!doctype html><html><head>
+        <link rel="stylesheet" href="/a.css">
+        <style>p { color: #00ff00; }</style>
+        <link rel="stylesheet" href="/a.css#second">
+      </head><body><p id="t">hello</p></body></html>)HTML")};
+    srv.routes["/a.css"] =
+        Route{http200("p { color: #ff0000; }", "Content-Type: text/css\r\n")};
+
+    net::DocumentLoader dl{net::ResourceLoader(fast_net_opts())};
+    auto page = dl.load(srv.url("/"));
+    CHECK(page.ok);
+    // 1 HTML fetch + 1 CSS fetch (the second <link> differs only by #fragment).
+    CHECK_EQ(srv.requests.load(), 2);
+    CHECK_EQ(page.external_sheets.size(), size_t{2});
+
+    auto st = page.build_styles();
+    dom::NodeId pid{};
+    for (dom::NodeId n : page.document.descendants(page.document.root())) {
+        if (page.document.tag_name(n) == "p") pid = n;
+    }
+    CHECK(!pid.is_null());
+    // The second <link> sits AFTER <style>green</style>, so red must win in source order.
+    CHECK_EQ(st[st.style_node_for(pid)].style.color, (css::Color{255, 0, 0, 255}));
+}
