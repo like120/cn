@@ -64,15 +64,45 @@ PremulColor PremulColor::from(css::Color c, double opacity) {
     return PremulColor{mul_div_255(c.r, a), mul_div_255(c.g, a), mul_div_255(c.b, a), a};
 }
 
-Bitmap::Bitmap(int width, int height, css::Color clear)
-    : width_(std::max(0, width)),
-      height_(std::max(0, height)),
-      px_(static_cast<size_t>(width_) * static_cast<size_t>(height_) * 4) {
+Bitmap::Bitmap(int width, int height, css::Color clear) { reset(width, height, clear); }
+
+void Bitmap::reset(int width, int height, css::Color clear) {
+    width_ = std::max(0, width);
+    height_ = std::max(0, height);
+    const size_t bytes = static_cast<size_t>(width_) * static_cast<size_t>(height_) * 4;
+    if (px_.capacity() < bytes) {
+        std::vector<uint8_t> fresh(bytes);
+        px_.swap(fresh);
+    } else {
+        px_.resize(bytes);
+    }
     const PremulColor c = PremulColor::from(clear);
     const uint8_t pat[4] = {c.r, c.g, c.b, c.a};
     // 4-byte memcpy pattern loop: endian-independent, no aliasing UB, auto-vectorizes
     // to 16-byte SIMD stores instead of four scalar byte stores per pixel.
     for (size_t i = 0; i + 3 < px_.size(); i += 4) std::memcpy(px_.data() + i, pat, 4);
+}
+
+void Bitmap::clear_rect(int x0, int y0, int x1, int y1, css::Color clear) {
+    x0 = std::clamp(x0, 0, width_);
+    x1 = std::clamp(x1, 0, width_);
+    y0 = std::clamp(y0, 0, height_);
+    y1 = std::clamp(y1, 0, height_);
+    if (x1 <= x0 || y1 <= y0) return;
+    const PremulColor c = PremulColor::from(clear);
+    const uint8_t pat[4] = {c.r, c.g, c.b, c.a};
+    if (x0 == 0 && x1 == width_) {
+        uint8_t* base = px_.data() + static_cast<size_t>(y0) * static_cast<size_t>(width_) * 4;
+        const size_t n = static_cast<size_t>(y1 - y0) * static_cast<size_t>(width_) * 4;
+        for (size_t i = 0; i + 3 < n; i += 4) std::memcpy(base + i, pat, 4);
+        return;
+    }
+    const size_t row_bytes = static_cast<size_t>(x1 - x0) * 4;
+    for (int y = y0; y < y1; ++y) {
+        uint8_t* row = px_.data() +
+                       (static_cast<size_t>(y) * static_cast<size_t>(width_) + static_cast<size_t>(x0)) * 4;
+        for (size_t i = 0; i + 3 < row_bytes; i += 4) std::memcpy(row + i, pat, 4);
+    }
 }
 
 std::vector<uint8_t> Bitmap::to_straight_rgba() const {
@@ -153,6 +183,8 @@ void Canvas::pop_clip() {
     if (!clip_stack_.empty()) {
         clip_ = clip_stack_.back();
         clip_stack_.pop_back();
+    } else {
+        clip_ = base_clip_;
     }
 }
 
@@ -389,10 +421,14 @@ void Canvas::blit_mask(int dst_x, int dst_y, int w, int h, const uint8_t* mask, 
     const PremulColor c = PremulColor::from(color, opacity);
     if (c.a == 0 || w <= 0 || h <= 0) return;
     const layout::Rect vis = clip_.intersect(full_rect());
-    const int cx0 = static_cast<int>(std::floor(vis.x));
-    const int cy0 = static_cast<int>(std::floor(vis.y));
-    const int cx1 = static_cast<int>(std::ceil(vis.right()));
-    const int cy1 = static_cast<int>(std::ceil(vis.bottom()));
+    // Rect::intersect clamps empty overlaps to zero width/height at max(x), max(y) — which
+    // may lie beyond the bitmap or at a fractional coordinate whose floor..ceil spans 1 px.
+    // Reject empty clips and clamp to bitmap bounds (no-op for any non-empty visible rect).
+    if (vis.is_empty()) return;
+    const int cx0 = std::max(0, static_cast<int>(std::floor(vis.x)));
+    const int cy0 = std::max(0, static_cast<int>(std::floor(vis.y)));
+    const int cx1 = std::min(bmp_.width(), static_cast<int>(std::ceil(vis.right())));
+    const int cy1 = std::min(bmp_.height(), static_cast<int>(std::ceil(vis.bottom())));
 
     const int x0 = std::max(dst_x, cx0);
     const int y0 = std::max(dst_y, cy0);
@@ -470,6 +506,7 @@ void Canvas::fill_line(double x0, double x1, double y, double thickness, css::Co
 void Canvas::composite_bitmap(const Bitmap& layer, double opacity) {
     if (opacity <= 0.0 || layer.width() != bmp_.width() || layer.height() != bmp_.height()) return;
     const layout::Rect vis = clip_.intersect(full_rect());
+    if (vis.is_empty()) return;
     const int x0 = std::max(0, static_cast<int>(std::floor(vis.x)));
     const int y0 = std::max(0, static_cast<int>(std::floor(vis.y)));
     const int x1 = std::min(bmp_.width(), static_cast<int>(std::ceil(vis.right())));

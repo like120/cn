@@ -35,6 +35,12 @@ public:
     Bitmap() = default;
     Bitmap(int width, int height, css::Color clear = css::Color::transparent());
 
+    // Resize + clear while retaining px_ capacity when shrinking/regrowing within a prior
+    // frame's allocation (avoids 12+ MiB mmap/munmap + page faults on every frame).
+    void reset(int width, int height, css::Color clear = css::Color::transparent());
+    // Clear an integer device-pixel sub-rectangle (clipped to bitmap bounds).
+    void clear_rect(int x0, int y0, int x1, int y1, css::Color clear = css::Color::transparent());
+
     int width() const { return width_; }
     int height() const { return height_; }
     bool empty() const { return width_ <= 0 || height_ <= 0; }
@@ -58,7 +64,20 @@ private:
 
 class Canvas {
 public:
-    explicit Canvas(Bitmap& target) : bmp_(target) { clip_ = full_rect(); }
+    explicit Canvas(Bitmap& target) : bmp_(target) {
+        base_clip_ = full_rect();
+        clip_ = base_clip_;
+    }
+
+    // Sets an un-poppable device clip floor (viewport damage rect / isolated group base).
+    // pop_clip() on an empty stack restores base_clip_ instead of full_rect(), so even
+    // malformed/crossing clip-vs-opacity streams can never paint outside the damage rect.
+    void set_base_clip(layout::Rect r) {
+        base_clip_ = full_rect().intersect(r);
+        clip_ = base_clip_;
+        clip_stack_.clear();
+    }
+    layout::Rect base_clip() const { return base_clip_; }
 
     Bitmap& bitmap() { return bmp_; }
     const Bitmap& bitmap() const { return bmp_; }
@@ -118,6 +137,7 @@ private:
     void blend_span(int y, int x0, int x1, PremulColor c);
 
     Bitmap& bmp_;
+    layout::Rect base_clip_;
     layout::Rect clip_;
     std::vector<layout::Rect> clip_stack_;
 };

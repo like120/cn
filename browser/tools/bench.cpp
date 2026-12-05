@@ -75,6 +75,7 @@ int main(int argc, char** argv) {
         if (scale == "all" || scale == "medium") pages.push_back(toy::browser::generate_bench_page(BenchScale::kMedium));
         if (scale == "all" || scale == "large") pages.push_back(toy::browser::generate_bench_page(BenchScale::kLarge));
 
+        std::vector<toy::browser::IncrementalResult> inc_results;
         std::vector<toy::browser::BenchResult> results;
         for (const auto& p : pages) {
             auto r = toy::browser::run_bench_repeated(p.html, runs, 1280, height);
@@ -100,8 +101,9 @@ int main(int argc, char** argv) {
         report << "## Incremental updates (inline-style LCA restyle + exact layout skip)\n\n";
         report << "| page | initial style (ms) | all-prices total (ms) | all style+rules (ms) | "
                   "DL (ms) | raster (ms) | relayouts | single-node total (ms) | single style (ms) | "
-                  "single relayouts | 100 no-op writes (ms) | no-op builds |\n";
-        report << "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n";
+                  "single DL (ms) | single dmg (ms) | single raster (ms) | single partial | "
+                  "single relayouts | 100 no-op writes (ms) | no-op builds | no-op rasters |\n";
+        report << "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n";
         report << std::fixed << std::setprecision(3);
         for (const auto& p : pages) {
             auto inc = toy::browser::run_incremental_color_bench(p.name, p.html, 1280, height);
@@ -109,8 +111,12 @@ int main(int argc, char** argv) {
                    << inc.color_update_total_ms << " | " << inc.color_style_ms << " | "
                    << inc.color_display_list_ms << " | " << inc.color_raster_ms << " | "
                    << inc.relayouts_on_color << " | " << inc.single_color_total_ms << " | "
-                   << inc.single_color_style_ms << " | " << inc.single_relayouts << " | "
-                   << inc.noop_100_writes_ms << " | " << inc.noop_style_builds << " |\n";
+                   << inc.single_color_style_ms << " | " << inc.single_color_dl_ms << " | "
+                   << inc.single_damage_ms << " | " << inc.single_color_raster_ms << " | "
+                   << inc.single_dirty_rasters << " | "
+                   << inc.single_relayouts << " | " << inc.noop_100_writes_ms << " | "
+                   << inc.noop_style_builds << " | " << inc.noop_rasterizations << " |\n";
+            inc_results.push_back(inc);
         }
 
         report << "\n## JS Mark-Sweep GC pause vs live object graph\n\n";
@@ -144,6 +150,7 @@ int main(int argc, char** argv) {
                    << ",\"selector_match_ms\":" << p.selector_match_ms
                    << ",\"layout_box_tree_ms\":" << p.layout_box_tree_ms
                    << ",\"layout_ifc_ms\":" << p.layout_ifc_ms
+                   << ",\"damage_diff_ms\":" << p.damage_diff_ms
                    << ",\"selectors_tested\":" << p.selectors_tested
                    << ",\"rules_tested\":" << p.rules_tested << ",\"rules_matched\":" << p.rules_matched
                    << ",\"cascade_records\":" << p.cascade_records << ",\"layout_boxes\":" << p.layout_boxes
@@ -151,6 +158,26 @@ int main(int argc, char** argv) {
                    << ",\"gc_max_pause_ms\":" << p.gc_max_pause_ms << ",\"png_bytes\":" << r.png_bytes
                    << ",\"pixel_crc32\":" << r.pixel_crc32 << ",\"layout_hash\":" << r.layout_hash << "}"
                    << (i + 1 < results.size() ? ",\n" : "\n");
+            }
+            js << "  ],\n  \"incremental\": [\n";
+            for (size_t i = 0; i < inc_results.size(); ++i) {
+                const auto& in = inc_results[i];
+                js << "    {\"name\":\"" << json_escape(in.name) << "\","
+                   << "\"all_prices_total_ms\":" << in.color_update_total_ms
+                   << ",\"all_style_ms\":" << in.color_style_ms
+                   << ",\"all_dl_ms\":" << in.color_display_list_ms
+                   << ",\"all_raster_ms\":" << in.color_raster_ms
+                   << ",\"relayouts\":" << in.relayouts_on_color
+                   << ",\"single_total_ms\":" << in.single_color_total_ms
+                   << ",\"single_style_ms\":" << in.single_color_style_ms
+                   << ",\"single_dl_ms\":" << in.single_color_dl_ms
+                   << ",\"single_raster_ms\":" << in.single_color_raster_ms
+                   << ",\"single_damage_ms\":" << in.single_damage_ms
+                   << ",\"single_dirty_rasters\":" << in.single_dirty_rasters
+                   << ",\"noop_100_ms\":" << in.noop_100_writes_ms
+                   << ",\"noop_style_builds\":" << in.noop_style_builds
+                   << ",\"noop_rasterizations\":" << in.noop_rasterizations << "}"
+                   << (i + 1 < inc_results.size() ? ",\n" : "\n");
             }
             js << "  ],\n  \"gc_scaling\": [\n";
             for (size_t i = 0; i < gc_points.size(); ++i) {

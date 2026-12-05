@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <utility>
 
 #include "toy/paint/png.hpp"
 
@@ -40,23 +42,65 @@ struct DecoSpan {
     layout::LayoutBoxId source_box = layout::kNullBox;
 };
 
+struct IntBox {
+    int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    bool empty() const { return x1 <= x0 || y1 <= y0; }
+};
+
+// Exact SSE2 trunc-toward-zero + correction for floor/ceil to int32 (|v| < 2^31), avoiding
+// libm floor/ceil/round PLT calls on baseline x86-64 (no -msse4.1 roundsd).
+inline int32_t fast_floor_i32(double v) {
+    if (!(v > -2147483000.0 && v < 2147483000.0)) return v <= 0.0 ? INT32_MIN / 2 : INT32_MAX / 2;
+    const int32_t t = static_cast<int32_t>(v);
+    return t - (v < static_cast<double>(t) ? 1 : 0);
+}
+inline int32_t fast_ceil_i32(double v) {
+    if (!(v > -2147483000.0 && v < 2147483000.0)) return v <= 0.0 ? INT32_MIN / 2 : INT32_MAX / 2;
+    const int32_t t = static_cast<int32_t>(v);
+    return t + (v > static_cast<double>(t) ? 1 : 0);
+}
+inline bool near_integral(double v) { return std::abs(v - std::round(v)) < 1e-6; }
+
+IntBox shift_meta_box(const PaintItemMeta& m, double dy, bool frac_y, int64_t dy_int,
+                      int tw, int th) {
+    if (m.x1 <= m.x0 || m.y1 <= m.y0 || tw <= 0 || th <= 0) return {};
+    IntBox out;
+    out.x0 = m.x0 > 0 ? m.x0 : 0;
+    out.x1 = m.x1 < tw ? m.x1 : tw;
+    if (!frac_y) {
+        const int64_t y0 = static_cast<int64_t>(m.y0) + dy_int;
+        const int64_t y1 = static_cast<int64_t>(m.y1) + dy_int;
+        out.y0 = y0 > 0 ? (y0 < th ? static_cast<int>(y0) : th) : 0;
+        out.y1 = y1 > 0 ? (y1 < th ? static_cast<int>(y1) : th) : 0;
+    } else {
+        const int32_t y0 = fast_floor_i32(static_cast<double>(m.y0) + dy);
+        const int32_t y1 = fast_ceil_i32(static_cast<double>(m.y1) + dy);
+        out.y0 = y0 > 0 ? (y0 < th ? y0 : th) : 0;
+        out.y1 = y1 > 0 ? (y1 < th ? y1 : th) : 0;
+    }
+    if (out.x1 <= out.x0 || out.y1 <= out.y0) return {};
+    return out;
+}
+
 class DisplayListBuilder {
 public:
     DisplayListBuilder(const layout::LayoutTree& tree, int vw, int vh, DisplayList& out,
                        const PaintOptions& opts)
         : tree_(tree), opts_(opts), list_(out) {
-        list_.items.clear();
         list_.width = vw;
         list_.height = vh;
         list_.canvas_color = opts.canvas_background;
     }
 
     void run() {
-        const LayoutBoxId root = tree_.root();
-        if (!root) return;
         // At most ~1 paint item per laid-out fragment on typical pages (large: 52.7k items
         // for 106k boxes); avoids reserving 2x (~39 MB) for a half-full item array.
-        list_.items.reserve(tree_.boxes().size());
+        list_.begin_rebuild(tree_.boxes().size());
+        const LayoutBoxId root = tree_.root();
+        if (!root) {
+            list_.finish_rebuild();
+            return;
+        }
 
         // CSS Backgrounds 3 §2.11.2: propagate <html> (or <body> if html is transparent)
         // background to the canvas; suppress double-painting on the donating box.
@@ -423,13 +467,14 @@ private:
     style::StyleNodeId body_sn_ = style::kNullStyleNode;
 };
 
-void draw_replaced(Canvas& canvas, const DisplayItem& it) {
+void draw_replaced(Canvas& canvas, const DisplayItem& it, double dy) {
     if (it.widths.top >= 100.0) {
         // Geometric list marker (::marker disc/circle/square) centered on baseline - 0.3em.
         const auto kind = static_cast<style::ListStyleType>(static_cast<int>(it.widths.top) - 100);
         const double size = std::max(3.0, it.font.font_size * 0.32);
         const double cx = it.rect.x + it.rect.width * 0.42;
-        const double cy = it.baseline - it.font.font_size * 0.32;
+        const double baseline = it.baseline + dy;
+        const double cy = baseline - it.font.font_size * 0.32;
         switch (kind) {
             case style::ListStyleType::kDisc:
                 canvas.fill_circle(cx, cy, size * 0.5, it.color, it.opacity);
@@ -446,7 +491,7 @@ void draw_replaced(Canvas& canvas, const DisplayItem& it) {
         return;
     }
     // Broken/unloaded replaced element (<img>): subtle box with diagonal cross.
-    const Rect r = it.rect;
+    const Rect r{it.rect.x, it.rect.y + dy, it.rect.width, it.rect.height};
     if (r.is_empty()) return;
     canvas.fill_rect(r, css::Color{241, 245, 249, 255}, it.opacity);
     const auto line_col = css::Color{148, 163, 184, 255};
@@ -551,25 +596,57 @@ DisplayList build_display_list(const layout::LayoutTree& tree, int viewport_widt
 void build_display_list_into(const layout::LayoutTree& tree, int viewport_width,
                              int viewport_height, DisplayList& out, const PaintOptions& opts) {
     DisplayListBuilder(tree, viewport_width, viewport_height, out, opts).run();
+    out.finish_rebuild();
 }
 
 void render_display_list(const DisplayList& list, Bitmap& target, FontManager& fonts,
-                         GlyphCache* cache) {
+                         GlyphCache* cache, const RenderView& view) {
     GlyphCache local_cache;
     GlyphCache& glyphs = cache ? *cache : local_cache;
+    const double dy = view.offset_y;
 
     // Use an explicit stack of {Canvas, opacity} — Canvas holds a Bitmap& so it is stable
     // as long as its Bitmap is owned by unique_ptr / target reference.
     struct CanvasEntry {
         std::unique_ptr<Canvas> canvas;
-        std::unique_ptr<Bitmap> owned;
+        Bitmap* owned = nullptr;  // points into layer_pool for offscreen groups
+        Rect base_clip;
         double opacity = 1.0;
     };
-    std::vector<CanvasEntry> stack;
-    stack.push_back(CanvasEntry{std::make_unique<Canvas>(target), nullptr, 1.0});
+    // Reuse offscreen opacity-group surfaces across frames/groups (thread-local pool,
+    // non-reentrant: render_display_list never calls itself recursively).
+    thread_local std::vector<std::unique_ptr<Bitmap>> layer_pool;
+    thread_local std::vector<CanvasEntry> stack;
+    stack.clear();
+    stack.push_back(CanvasEntry{std::make_unique<Canvas>(target), nullptr, {}, 1.0});
+    if (view.clip_to_rect) {
+        stack.back().canvas->set_base_clip(
+            Rect{static_cast<double>(view.clip_x0), static_cast<double>(view.clip_y0),
+                 static_cast<double>(view.clip_x1 - view.clip_x0),
+                 static_cast<double>(view.clip_y1 - view.clip_y0)});
+    }
+    stack.back().base_clip = stack.back().canvas->base_clip();
 
-    for (const auto& it : list.items) {
+    const bool meta_cull = view.clip_to_rect && list.has_meta();
+    const bool frac_dy = !near_integral(dy);
+    const int64_t dy_int = frac_dy ? 0 : static_cast<int64_t>(std::llround(dy));
+    const IntBox view_clip{view.clip_x0, view.clip_y0, view.clip_x1, view.clip_y1};
+    for (size_t item_idx = 0; item_idx < list.items.size(); ++item_idx) {
+        if (meta_cull) {
+            const PaintItemMeta& m = list.meta[item_idx];
+            if (!(m.flags & kMetaStackOp)) {
+                const IntBox ib = shift_meta_box(m, dy, frac_dy, dy_int, target.width(), target.height());
+                if (ib.empty() || ib.x1 <= view_clip.x0 || ib.x0 >= view_clip.x1 ||
+                    ib.y1 <= view_clip.y0 || ib.y0 >= view_clip.y1) {
+                    continue;
+                }
+            }
+        }
+        const auto& it = list.items[item_idx];
         Canvas& c = *stack.back().canvas;
+        const double ry = it.rect.y + dy;
+        const double rbottom = ry + it.rect.height;  // == (it.rect.y + dy) + h; see bottom() below
+        const double rbase = it.baseline + dy;
         // Conservative viewport/clip culling (never cull clip/opacity stack ops).
         // Generous 1–2em margins around text baselines guarantee no glyph overhang is lost;
         // kFillRect uses zero pad (fill_rect intersects with the exact same clip rect).
@@ -578,64 +655,83 @@ void render_display_list(const DisplayList& list, Bitmap& target, FontManager& f
             const Rect clip = c.current_clip();
             if (it.op == PaintOp::kDrawText || it.op == PaintOp::kDrawLine) {
                 const double pad = it.font.font_size > 0 ? it.font.font_size : 0.0;
-                const double top = std::min(it.rect.y, it.baseline - 2.0 * pad);
-                const double bottom = std::max(it.rect.bottom(), it.baseline + pad);
+                const double top = std::min(ry, rbase - 2.0 * pad);
+                const double bottom = std::max(rbottom, rbase + pad);
                 if (bottom < clip.y || top > clip.bottom() ||
                     it.rect.right() + pad < clip.x || it.rect.x - pad > clip.right()) {
                     continue;
                 }
-            } else if (it.rect.bottom() < clip.y || it.rect.y > clip.bottom() ||
+            } else if (rbottom < clip.y || ry > clip.bottom() ||
                        it.rect.right() < clip.x || it.rect.x > clip.right()) {
                 continue;
             }
         }
+        const Rect shifted_rect{it.rect.x, ry, it.rect.width, it.rect.height};
         switch (it.op) {
             case PaintOp::kFillRect:
-                c.fill_rect(it.rect, it.color, it.opacity);
+                c.fill_rect(shifted_rect, it.color, it.opacity);
                 break;
             case PaintOp::kDrawBorder:
-                c.draw_border(it.rect, it.widths, it.border_styles, it.border_colors, it.opacity);
+                c.draw_border(shifted_rect, it.widths, it.border_styles, it.border_colors, it.opacity);
                 break;
             case PaintOp::kDrawLine: {
                 const int kind = static_cast<int>(it.widths.top);
                 const FontFace face = fonts.select(it.font.families(), it.font.font_weight,
                                                    it.font.font_style);
                 double thick = std::max(1.0, std::round(it.font.font_size / 14.0));
-                double y = it.baseline;
+                double y = rbase;
                 if (kind == 1) {
                     const double off = face.font ? face.font->underline_offset_px(it.font.font_size)
                                                  : it.font.font_size * 0.10;
                     if (face.font) thick = face.font->underline_thickness_px(it.font.font_size);
-                    y = it.baseline + off;
+                    y = rbase + off;
                 } else if (kind == 2) {
                     double asc = it.font.font_size * 0.9;
                     if (face.font) asc = face.font->metrics_px(it.font.font_size).ascent;
-                    y = it.baseline - asc;
+                    y = rbase - asc;
                 } else {
                     double xh = it.font.font_size * 0.5;
                     if (face.font) xh = face.font->metrics_px(it.font.font_size).x_height;
-                    y = it.baseline - xh * 0.55;
+                    y = rbase - xh * 0.55;
                 }
                 c.fill_line(it.rect.x, it.rect.right(), y, thick, it.color, it.opacity);
                 break;
             }
             case PaintOp::kDrawReplaced:
-                draw_replaced(c, it);
+                draw_replaced(c, it, dy);
                 break;
             case PaintOp::kPushClip:
-                c.push_clip(it.rect);
+                c.push_clip(shifted_rect);
                 break;
             case PaintOp::kPopClip:
                 c.pop_clip();
                 break;
             case PaintOp::kBeginOpacity: {
-                auto offscreen = std::make_unique<Bitmap>(target.width(), target.height(),
-                                                          css::Color::transparent());
+                const size_t depth = stack.size() - 1;
+                if (layer_pool.size() <= depth) layer_pool.resize(depth + 1);
+                if (!layer_pool[depth]) layer_pool[depth] = std::make_unique<Bitmap>();
+                Bitmap* offscreen = layer_pool[depth].get();
+                if (offscreen->width() != target.width() || offscreen->height() != target.height()) {
+                    offscreen->reset(target.width(), target.height(), css::Color::transparent());
+                } else if (view.clip_to_rect) {
+                    // composite_bitmap only reads inside current clip; clearing just the
+                    // damaged device rect avoids touching 12 MiB per opacity group.
+                    const Rect cc = c.current_clip();
+                    offscreen->clear_rect(static_cast<int>(std::floor(cc.x)),
+                                          static_cast<int>(std::floor(cc.y)),
+                                          static_cast<int>(std::ceil(cc.right())),
+                                          static_cast<int>(std::ceil(cc.bottom())),
+                                          css::Color::transparent());
+                } else {
+                    offscreen->clear_rect(0, 0, target.width(), target.height(),
+                                          css::Color::transparent());
+                }
                 CanvasEntry next;
                 next.canvas = std::make_unique<Canvas>(*offscreen);
-                next.canvas->push_clip(c.current_clip());
+                next.base_clip = c.current_clip();
+                next.canvas->set_base_clip(next.base_clip);
                 next.opacity = it.opacity;
-                next.owned = std::move(offscreen);
+                next.owned = offscreen;
                 stack.push_back(std::move(next));
                 break;
             }
@@ -643,7 +739,13 @@ void render_display_list(const DisplayList& list, Bitmap& target, FontManager& f
                 if (stack.size() > 1) {
                     CanvasEntry top = std::move(stack.back());
                     stack.pop_back();
-                    stack.back().canvas->composite_bitmap(*top.owned, top.opacity);
+                    // Composite strictly inside the group's base clip: identity for balanced
+                    // nesting, and prevents reading uncleared pooled offscreen pixels when a
+                    // malformed stream pops a pre-group clip before kEndOpacity.
+                    Canvas& dst = *stack.back().canvas;
+                    dst.push_clip(top.base_clip);
+                    dst.composite_bitmap(*top.owned, top.opacity);
+                    dst.pop_clip();
                 }
                 break;
             }
@@ -659,7 +761,7 @@ void render_display_list(const DisplayList& list, Bitmap& target, FontManager& f
                         const uint32_t cp = layout::next_codepoint(it.text, pos);
                         if (cp > 0x20) {
                             const double w = it.font.font_size * 0.5;
-                            c.draw_border(Rect{px, it.baseline - it.font.font_size * 0.75, w,
+                            c.draw_border(Rect{px, rbase - it.font.font_size * 0.75, w,
                                                it.font.font_size * 0.9},
                                           layout::EdgeSizes{1, 1, 1, 1},
                                           {BorderStyle::kSolid, BorderStyle::kSolid, BorderStyle::kSolid,
@@ -673,7 +775,7 @@ void render_display_list(const DisplayList& list, Bitmap& target, FontManager& f
                     break;
                 }
                 double pen_x = it.rect.x;
-                const int base_y = static_cast<int>(std::lround(it.baseline));
+                const int base_y = static_cast<int>(std::lround(rbase));
                 const double primary_scale = primary.font->scale_for(font_size);
                 size_t pos = 0;
                 const TrueTypeFont* prev_font = nullptr;
@@ -706,6 +808,402 @@ void render_display_list(const DisplayList& list, Bitmap& target, FontManager& f
             }
         }
     }
+}
+
+namespace {
+
+IntBox union_box(IntBox a, IntBox b) {
+    if (a.empty()) return b;
+    if (b.empty()) return a;
+    return IntBox{std::min(a.x0, b.x0), std::min(a.y0, b.y0), std::max(a.x1, b.x1),
+                  std::max(a.y1, b.y1)};
+}
+
+inline uint64_t mix_word(uint64_t h, uint64_t w) {
+    h ^= w;
+    h *= 0x9e3779b185ebca87ULL;
+    return h ^ (h >> 29);
+}
+
+struct DualHash {
+    uint64_t a = 0x9e3779b97f4a7c15ULL;
+    uint64_t b = 0xbf58476d1ce4e5b9ULL;
+    uint64_t tail = 0;
+    uint32_t tail_n = 0;
+    uint64_t total = 0;
+
+    inline void word(uint64_t v) {
+        a = mix_word(a, v);
+        b = mix_word(b, v ^ 0x94d049bb133111ebULL);
+        ++total;
+    }
+    inline void bytes(const void* p, size_t n) {
+        const auto* s = static_cast<const uint8_t*>(p);
+        total += n;
+        size_t i = 0;
+        if (tail_n) {
+            while (i < n && tail_n < 8) tail |= static_cast<uint64_t>(s[i++]) << (8 * tail_n++);
+            if (tail_n == 8) {
+                word(tail);
+                tail = 0;
+                tail_n = 0;
+            }
+        }
+        for (; i + 8 <= n; i += 8) {
+            uint64_t v;
+            std::memcpy(&v, s + i, 8);
+            word(v);
+        }
+        while (i < n) tail |= static_cast<uint64_t>(s[i++]) << (8 * tail_n++);
+    }
+    inline void dbl(double d) {
+        uint64_t v;
+        std::memcpy(&v, &d, 8);
+        word(v);
+    }
+    inline void u32(uint32_t v) { word(static_cast<uint64_t>(v)); }
+    inline uint64_t finish_a() {
+        if (tail_n) word(tail);
+        return mix_word(a, total * 0x517cc1b727220a95ULL);
+    }
+    inline uint64_t finish_b() const { return b ^ (total * 0x27220a95ULL); }
+};
+
+}  // namespace
+
+PaintItemMeta DisplayList::summarize(const DisplayItem& it) {
+    PaintItemMeta m;
+    const double rx = it.rect.x, ry = it.rect.y;
+    const double rr = rx + it.rect.width, rb = ry + it.rect.height;
+    const double base = it.baseline;
+    auto set_box = [&](double x0, double y0, double x1, double y1) {
+        if (x1 > x0 && y1 > y0) {
+            m.x0 = fast_floor_i32(x0);
+            m.y0 = fast_floor_i32(y0);
+            m.x1 = fast_ceil_i32(x1);
+            m.y1 = fast_ceil_i32(y1);
+        }
+    };
+    switch (it.op) {
+        case PaintOp::kFillRect:
+            set_box(rx - 1.0, ry - 1.0, rr + 1.0, rb + 1.0);
+            break;
+        case PaintOp::kDrawBorder: {
+            double wmax = it.widths.top > it.widths.right ? it.widths.top : it.widths.right;
+            wmax = wmax > it.widths.bottom ? wmax : it.widths.bottom;
+            wmax = wmax > it.widths.left ? wmax : it.widths.left;
+            const double pad = (wmax > 0.0 ? wmax : 0.0) * 0.5 + 2.0;
+            set_box(rx - pad, ry - pad, rr + pad, rb + pad);
+            break;
+        }
+        case PaintOp::kDrawLine: {
+            const double fs = it.font.font_size > 0.0 ? it.font.font_size : 0.0;
+            const double t1 = ry < base - 1.5 * fs ? ry : base - 1.5 * fs;
+            const double b1 = rb > base + fs ? rb : base + fs;
+            set_box(rx - 2.0, t1 - 2.0, rr + 2.0, b1 + 2.0);
+            break;
+        }
+        case PaintOp::kDrawText: {
+            const double fs = it.font.font_size > 0.0 ? it.font.font_size : 0.0;
+            const double pad = fs + 2.0;  // >= render_display_list's +-fs horizontal cull pad
+            const double t1 = ry < base - 2.0 * fs ? ry : base - 2.0 * fs;
+            const double b1 = rb > base + fs ? rb : base + fs;
+            set_box(rx - pad, t1 - 2.0, rr + pad, b1 + 2.0);
+            break;
+        }
+        case PaintOp::kDrawReplaced: {
+            if (it.widths.top >= 100.0) {
+                // Geometric ::marker (disc/circle/square): all vertices lie within size/2 of
+                // (cx, cy) — tight bounds that provably contain the polygon's min_x/min_y.
+                const double fs = it.font.font_size > 0.0 ? it.font.font_size : 0.0;
+                const double half = (fs * 0.32 > 3.0 ? fs * 0.32 : 3.0) * 0.5;
+                const double cx = rx + it.rect.width * 0.42;
+                const double cy = base - fs * 0.32;
+                set_box(cx - half - 2.0, cy - half - 2.0, cx + half + 2.0, cy + half + 2.0);
+            } else {
+                // Broken <img>: background rect, 1px border & two diagonal quads span r.
+                set_box(rx - 2.0, ry - 2.0, rr + 2.0, rb + 2.0);
+            }
+            break;
+        }
+        case PaintOp::kPushClip:
+        case PaintOp::kPopClip:
+        case PaintOp::kBeginOpacity:
+        case PaintOp::kEndOpacity:
+            break;
+    }
+    DualHash h;
+    h.u32(static_cast<uint32_t>(it.op));
+    h.dbl(it.rect.x);
+    h.dbl(it.rect.y);
+    h.dbl(it.rect.width);
+    h.dbl(it.rect.height);
+    h.u32(static_cast<uint32_t>(it.color.r) | (static_cast<uint32_t>(it.color.g) << 8) |
+          (static_cast<uint32_t>(it.color.b) << 16) | (static_cast<uint32_t>(it.color.a) << 24));
+    h.dbl(it.opacity);
+    // families() is either an immutable shared_ptr<const Vec> or a process-lifetime static;
+    // mixing its address is 1 word instead of ~29 string bytes per text item. A different
+    // address with equal contents only yields conservative (slightly larger) damage, never
+    // missed damage.
+    auto feed_families = [&]() {
+        h.word(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&it.font.families())));
+    };
+    switch (it.op) {
+        case PaintOp::kDrawBorder:
+            h.dbl(it.widths.top);
+            h.dbl(it.widths.right);
+            h.dbl(it.widths.bottom);
+            h.dbl(it.widths.left);
+            h.bytes(&it.border_styles, sizeof(it.border_styles));
+            h.bytes(&it.border_colors, sizeof(it.border_colors));
+            m.flags |= kMetaOriginPoly;
+            break;
+        case PaintOp::kDrawReplaced:
+            h.dbl(it.widths.top);
+            h.dbl(it.baseline);
+            h.dbl(it.font.font_size);
+            m.flags |= kMetaOriginPoly;
+            break;
+        case PaintOp::kDrawLine:
+            h.dbl(it.widths.top);
+            h.dbl(it.baseline);
+            h.dbl(it.font.font_size);
+            h.u32(static_cast<uint32_t>(it.font.font_weight) |
+                  (static_cast<uint32_t>(it.font.font_style) << 16));
+            feed_families();
+            break;
+        case PaintOp::kDrawText:
+            h.dbl(it.baseline);
+            h.dbl(it.font.font_size);
+            h.u32(static_cast<uint32_t>(it.font.font_weight) |
+                  (static_cast<uint32_t>(it.font.font_style) << 16));
+            feed_families();
+            h.u32(static_cast<uint32_t>(it.text.size()));
+            h.bytes(it.text.data(), it.text.size());
+            break;
+        case PaintOp::kFillRect:
+            // Axis-aligned rects are integer-clip invariant: fill_rect intersects with the
+            // integer clip first, discarding only partial-coverage pixels strictly outside
+            // the clip; inside the clip blend_span and fill_polygons both write full alpha.
+            break;
+        case PaintOp::kPushClip:
+        case PaintOp::kBeginOpacity:
+            m.flags |= kMetaStackOp | kMetaStackPush;
+            break;
+        case PaintOp::kPopClip:
+        case PaintOp::kEndOpacity:
+            m.flags |= kMetaStackOp;
+            break;
+    }
+    m.h2 = h.finish_b();
+    m.h1 = h.finish_a();
+    return m;
+}
+
+void DisplayList::begin_rebuild(size_t reserve_items) {
+    items.reserve(reserve_items);
+    if (meta.capacity() < reserve_items) meta.reserve(reserve_items);
+    write_idx_ = 0;
+    rebuilding_ = true;
+}
+
+void DisplayList::finish_rebuild() {
+    items.resize(write_idx_);
+    meta.resize(write_idx_);
+    rebuilding_ = false;
+}
+
+namespace {
+
+bool meta_origin_sensitive(const PaintItemMeta& m, bool fontless) {
+    return (m.flags & kMetaOriginPoly) != 0 || (fontless && !(m.flags & kMetaStackOp));
+}
+
+bool fast_meta_equal(const PaintItemMeta& a, const PaintItemMeta& b) {
+    return a.h1 == b.h1 && a.h2 == b.h2;
+}
+
+}  // namespace
+
+DamageRect compute_display_list_damage(const DisplayList& prev, const DisplayList& next,
+                                       const FontManager& fonts, int target_w, int target_h,
+                                       double offset_y) {
+    if (target_w <= 0 || target_h <= 0) return DamageRect{0, 0, 0, 0, false};
+    if (prev.width != next.width || prev.height != next.height ||
+        !(prev.canvas_color == next.canvas_color) || !prev.has_meta()) {
+        return DamageRect{0, 0, target_w, target_h, true};
+    }
+    return compute_meta_damage(prev.meta, next, fonts, target_w, target_h, offset_y);
+}
+
+DamageRect compute_meta_damage(const std::vector<PaintItemMeta>& prev_meta,
+                               const DisplayList& next, const FontManager& fonts,
+                               int target_w, int target_h, double offset_y) {
+    const DamageRect full_dmg{0, 0, target_w, target_h, true};
+    if (target_w <= 0 || target_h <= 0) return DamageRect{0, 0, 0, 0, false};
+    if (!next.has_meta() || prev_meta.size() != next.meta.size()) return full_dmg;
+    const auto& a = prev_meta;
+    const auto& b = next.meta;
+    const size_t n = b.size();
+    size_t lcp = 0;
+    while (lcp < n && fast_meta_equal(a[lcp], b[lcp])) ++lcp;
+    if (lcp == n) return DamageRect{0, 0, 0, 0, false};
+    size_t lcs = 0;
+    while (lcs < n - lcp && fast_meta_equal(a[n - 1 - lcs], b[n - 1 - lcs])) ++lcs;
+
+    const bool frac_y = !near_integral(offset_y);
+    const int64_t dy_int = frac_y ? 0 : static_cast<int64_t>(std::llround(offset_y));
+    IntBox dmg;
+    for (size_t i = lcp; i < n - lcs; ++i) {
+        dmg = union_box(dmg, shift_meta_box(a[i], offset_y, frac_y, dy_int, target_w, target_h));
+        dmg = union_box(dmg, shift_meta_box(b[i], offset_y, frac_y, dy_int, target_w, target_h));
+    }
+    // Stack ops have empty own bounds, but changing kBeginOpacity (group alpha) or kPushClip
+    // repaints every pixel inside the opened scope — including when all children and the
+    // matching close op were trimmed into the common suffix. Only paid when a stack op
+    // appears in the differing middle (never on plain text/background/border color edits).
+    bool middle_has_stack = false;
+    for (size_t i = lcp; i < n - lcs && !middle_has_stack; ++i) {
+        if (((a[i].flags ^ b[i].flags) & kMetaStackOp) || !fast_meta_equal(a[i], b[i])) {
+            if ((a[i].flags | b[i].flags) & kMetaStackOp) middle_has_stack = true;
+        }
+    }
+    if (middle_has_stack) {
+        struct GroupScan {
+            std::vector<IntBox> open_box;
+            int depth_entry = 0;
+            int depth_mid = 0;
+            bool balanced = true;
+        };
+        auto scan_groups = [&](const std::vector<PaintItemMeta>& m) {
+            GroupScan gs;
+            gs.open_box.assign(n, IntBox{});
+            std::vector<std::pair<size_t, IntBox>> stk;
+            stk.reserve(16);
+            stk.emplace_back(n, IntBox{});
+            for (size_t i = 0; i < n; ++i) {
+                if (i == lcp) gs.depth_entry = static_cast<int>(stk.size()) - 1;
+                if (i == n - lcs) gs.depth_mid = static_cast<int>(stk.size()) - 1;
+                const uint32_t f = m[i].flags;
+                if (f & kMetaStackOp) {
+                    if (f & kMetaStackPush) {
+                        stk.emplace_back(i, IntBox{});
+                    } else {
+                        if (stk.size() <= 1) {
+                            gs.balanced = false;
+                            return gs;
+                        }
+                        const auto [open_idx, box] = stk.back();
+                        stk.pop_back();
+                        if (open_idx < n) gs.open_box[open_idx] = box;
+                        stk.back().second = union_box(stk.back().second, box);
+                    }
+                } else {
+                    const IntBox ib =
+                        shift_meta_box(m[i], offset_y, frac_y, dy_int, target_w, target_h);
+                    stk.back().second = union_box(stk.back().second, ib);
+                }
+            }
+            if (stk.size() != 1) gs.balanced = false;
+            return gs;
+        };
+        const GroupScan ga = scan_groups(a);
+        const GroupScan gb = scan_groups(b);
+        if (!ga.balanced || !gb.balanced || ga.depth_entry != gb.depth_entry ||
+            ga.depth_mid != gb.depth_mid) {
+            return full_dmg;
+        }
+        for (size_t i = lcp; i < n - lcs; ++i) {
+            if ((a[i].flags & kMetaStackOp) != (b[i].flags & kMetaStackOp)) return full_dmg;
+            if ((b[i].flags & kMetaStackPush) && !fast_meta_equal(a[i], b[i])) {
+                dmg = union_box(dmg, ga.open_box[i]);
+                dmg = union_box(dmg, gb.open_box[i]);
+            }
+        }
+    }
+    if (dmg.empty()) return DamageRect{0, 0, 0, 0, false};
+
+    const int64_t full_area = static_cast<int64_t>(target_w) * static_cast<int64_t>(target_h);
+    auto too_large = [&](const IntBox& d) {
+        const int64_t area = static_cast<int64_t>(d.x1 - d.x0) * static_cast<int64_t>(d.y1 - d.y0);
+        return area * 100 >= full_area * 45;
+    };
+    if (too_large(dmg)) return full_dmg;
+
+    const bool fontless = fonts.loaded_font_count() == 0;
+    auto touches = [&](const IntBox& ib) {
+        return !ib.empty() && ib.x1 > dmg.x0 && ib.x0 < dmg.x1 && ib.y1 > dmg.y0 && ib.y0 < dmg.y1;
+    };
+    auto fold_box = [&](const IntBox& ib) {
+        if (!touches(ib)) return false;
+        if (ib.x0 >= dmg.x0 && ib.y0 >= dmg.y0 && ib.x1 <= dmg.x1 && ib.y1 <= dmg.y1) return false;
+        dmg = union_box(dmg, ib);
+        return true;
+    };
+    for (size_t iter = 0; iter <= n; ++iter) {
+        bool grew = false;
+        for (size_t i = 0; i < n; ++i) {
+            const PaintItemMeta& m = b[i];
+            if (!meta_origin_sensitive(m, fontless)) continue;
+            const IntBox coarse = shift_meta_box(m, offset_y, frac_y, dy_int, target_w, target_h);
+            if (coarse.empty() || coarse.x1 <= dmg.x0 || coarse.x0 >= dmg.x1 ||
+                coarse.y1 <= dmg.y0 || coarse.y0 >= dmg.y1) {
+                continue;
+            }
+            const DisplayItem& it = next.items[i];
+            if (it.op == PaintOp::kDrawBorder) {
+                // Borders only paint in their 4 edge bands (miters in corner squares, dash/dot
+                // caps within +-w/2 outside and <=w inside). Damage wholly inside the padding
+                // box never touches border pixels; decompose into bands to avoid swallowing
+                // an entire bordered container for an interior text change.
+                const double rx = it.rect.x, ry = it.rect.y + offset_y;
+                const double rr = rx + it.rect.width, rb = ry + it.rect.height;
+                const double wt = std::max(0.0, it.widths.top);
+                const double wr = std::max(0.0, it.widths.right);
+                const double wb = std::max(0.0, it.widths.bottom);
+                const double wl = std::max(0.0, it.widths.left);
+                auto band = [&](double x0, double y0, double x1, double y1) {
+                    PaintItemMeta bm{};
+                    bm.x0 = fast_floor_i32(x0);
+                    bm.y0 = fast_floor_i32(y0);
+                    bm.x1 = fast_ceil_i32(x1);
+                    bm.y1 = fast_ceil_i32(y1);
+                    return shift_meta_box(bm, 0.0, false, 0, target_w, target_h);
+                };
+                const double wmax = std::max({wt, wr, wb, wl});
+                const IntBox bt = wt > 0.0 ? band(rx - wmax * 0.5 - 2.0, ry - wt * 0.5 - 2.0,
+                                                  rr + wmax * 0.5 + 2.0, ry + wt + 2.0) : IntBox{};
+                const IntBox bb = wb > 0.0 ? band(rx - wmax * 0.5 - 2.0, rb - wb - 2.0,
+                                                  rr + wmax * 0.5 + 2.0, rb + wb * 0.5 + 2.0) : IntBox{};
+                const IntBox bl = wl > 0.0 ? band(rx - wl * 0.5 - 2.0, ry - wmax * 0.5 - 2.0,
+                                                  rx + wl + 2.0, rb + wmax * 0.5 + 2.0) : IntBox{};
+                const IntBox br = wr > 0.0 ? band(rr - wr - 2.0, ry - wmax * 0.5 - 2.0,
+                                                  rr + wr * 0.5 + 2.0, rb + wmax * 0.5 + 2.0) : IntBox{};
+                if (touches(bt) || touches(bb) || touches(bl) || touches(br)) {
+                    const IntBox before = dmg;
+                    dmg = union_box(dmg, bt);
+                    dmg = union_box(dmg, bb);
+                    dmg = union_box(dmg, bl);
+                    dmg = union_box(dmg, br);
+                    // Anchor the border's top-left so fill_polygons computes the exact same
+                    // (x0, y0) == (origin_x, origin_y) as an unclipped full-frame pass even
+                    // when only the right or bottom band was touched.
+                    const IntBox anchor = band(rx - wl * 0.5 - 2.0, ry - wt * 0.5 - 2.0,
+                                               rx - wl * 0.5 - 1.0, ry - wt * 0.5 - 1.0);
+                    dmg = union_box(dmg, anchor);
+                    if (dmg.x0 != before.x0 || dmg.y0 != before.y0 ||
+                        dmg.x1 != before.x1 || dmg.y1 != before.y1) {
+                        grew = true;
+                    }
+                }
+            } else {
+                grew |= fold_box(coarse);
+            }
+            if (too_large(dmg)) return full_dmg;
+        }
+        if (!grew) break;
+    }
+    return DamageRect{dmg.x0, dmg.y0, dmg.x1, dmg.y1, false};
 }
 
 Bitmap render_page(const layout::LayoutTree& tree, int viewport_width, int viewport_height,

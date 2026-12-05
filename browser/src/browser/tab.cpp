@@ -578,17 +578,21 @@ void Tab::ensure_layout() {
             }
         }
         ++stats_.layout_builds;
-        p.display_list.reset();
         p.dirty = DirtyHint::kPaint;
         p.scroll_y = std::clamp(p.scroll_y, 0.0, max_scroll_y(p));
     }
 }
 
-paint::Bitmap Tab::render(bool full_page) {
+paint::Bitmap Tab::render(bool full_page) { return render_ref(full_page); }
+
+const paint::Bitmap& Tab::render_ref(bool full_page) {
     ensure_layout();
     if (history_.empty() || !history_[index_]->layout_tree) {
-        return paint::Bitmap(opts_.viewport_width, opts_.viewport_height,
-                             css::Color{255, 255, 255, 255});
+        thread_local paint::Bitmap empty;
+        if (empty.width() != opts_.viewport_width || empty.height() != opts_.viewport_height) {
+            empty.reset(opts_.viewport_width, opts_.viewport_height, css::Color{255, 255, 255, 255});
+        }
+        return empty;
     }
     Page& p = *history_[index_];
     const int full_h =
@@ -603,33 +607,67 @@ paint::Bitmap Tab::render(bool full_page) {
         p.dl_width = opts_.viewport_width;
         p.dl_height = full_h;
         p.dirty = DirtyHint::kNone;
+        ++p.dl_generation;
         ++stats_.display_list_builds;
     }
+    const double effective_scroll = full_page ? 0.0 : p.scroll_y;
     {
         profile::ScopedTimer timer(&profile::PipelineProfile::rasterize_ms);
-        paint::Bitmap bmp(opts_.viewport_width, out_h, p.display_list->canvas_color);
-        if (full_page || p.scroll_y == 0.0) {
-            paint::render_display_list(*p.display_list, bmp, *fonts_, &glyph_cache_);
-        } else {
-            paint::DisplayList shifted;
-            shifted.width = opts_.viewport_width;
-            shifted.height = out_h;
-            shifted.canvas_color = p.display_list->canvas_color;
-            shifted.items = p.display_list->items;
-            for (auto& it : shifted.items) {
-                it.rect.y -= p.scroll_y;
-                it.baseline -= p.scroll_y;
-            }
-            paint::render_display_list(shifted, bmp, *fonts_, &glyph_cache_);
+        const bool size_changed =
+            p.frame_w != opts_.viewport_width || p.frame_h != out_h || p.frame_full_page != full_page;
+        if (!size_changed && p.frame_valid && p.painted_dl_generation == p.dl_generation &&
+            p.frame_scroll_y == effective_scroll) {
+            ++stats_.cached_frame_hits;
+            return p.frame;
         }
+        paint::RenderView view;
+        view.offset_y = full_page ? 0.0 : -p.scroll_y;
+        bool painted_partial = false;
+        if (!size_changed && p.frame_valid && p.frame_scroll_y == effective_scroll &&
+            !p.painted_meta.empty() && p.painted_dl_generation != p.dl_generation) {
+            profile::ScopedTimer diff_timer(&profile::PipelineProfile::damage_diff_ms);
+            const paint::DamageRect dmg = paint::compute_meta_damage(
+                p.painted_meta, *p.display_list, *fonts_, opts_.viewport_width, out_h,
+                view.offset_y);
+            if (dmg.empty()) {
+                p.painted_dl_generation = p.dl_generation;
+                ++stats_.cached_frame_hits;
+                return p.frame;
+            }
+            if (!dmg.full) {
+                p.frame.clear_rect(dmg.x0, dmg.y0, dmg.x1, dmg.y1, p.display_list->canvas_color);
+                view.clip_to_rect = true;
+                view.clip_x0 = dmg.x0;
+                view.clip_y0 = dmg.y0;
+                view.clip_x1 = dmg.x1;
+                view.clip_y1 = dmg.y1;
+                painted_partial = true;
+            }
+        }
+        if (!painted_partial) {
+            p.frame.reset(opts_.viewport_width, out_h, p.display_list->canvas_color);
+        }
+        paint::render_display_list(*p.display_list, p.frame, *fonts_, &glyph_cache_, view);
+        // Ping-pong shadow buffers: copy into the spare (which already owns capacity from
+        // two frames ago) then swap — zero heap allocations/page faults per painted frame.
+        p.spare_meta = p.display_list->meta;
+        p.painted_meta.swap(p.spare_meta);
+        if (painted_partial) ++stats_.dirty_rect_rasters;
+        p.frame_w = opts_.viewport_width;
+        p.frame_h = out_h;
+        p.frame_full_page = full_page;
+        p.frame_valid = true;
+        p.frame_scroll_y = effective_scroll;
+        p.painted_dl_generation = p.dl_generation;
         ++stats_.rasterizations;
-        return bmp;
+        return p.frame;
     }
 }
 
 std::string Tab::save_png(const std::string& path, bool full_page) {
-    paint::Bitmap bmp = render(full_page);
-    const auto straight = bmp.to_straight_rgba();
+    const paint::Bitmap& bmp = render_ref(full_page);
+    thread_local std::vector<uint8_t> straight;
+    bmp.to_straight_rgba(straight);
     const auto png = paint::encode_png_rgba8(bmp.width(), bmp.height(), straight);
     std::error_code ec;
     const std::filesystem::path fp(path);

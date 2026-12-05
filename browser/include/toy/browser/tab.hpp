@@ -47,6 +47,8 @@ public:
         uint64_t mutations = 0;
         uint64_t skipped_layouts = 0;  // kStyle mutations whose layout inputs were unchanged
         uint64_t incremental_restyles = 0;  // in-place subtree restyles (inline style LCA only)
+        uint64_t cached_frame_hits = 0;     // render_ref served retained frame with 0 raster work
+        uint64_t dirty_rect_rasters = 0;    // partial-surface rasterizations (damage < full frame)
         uint64_t scripts_executed = 0;
     };
 
@@ -95,7 +97,11 @@ public:
     void ensure_style();
     void ensure_layout();
     // Renders current viewport (or full document height when `full_page`).
+    // Returns an owned copy of the retained frame surface.
     paint::Bitmap render(bool full_page = false);
+    // Zero-copy borrowed view of the page's retained frame surface (valid until the next
+    // render/mutation on this tab). Re-rasterizes only when layout/display-list/scroll changed.
+    const paint::Bitmap& render_ref(bool full_page = false);
     // Saves PNG to `path` (creates parent directories); returns error string or "" on success.
     std::string save_png(const std::string& path, bool full_page = false);
 
@@ -129,8 +135,18 @@ private:
         std::optional<style::StyleTree> style_tree;
         std::optional<layout::LayoutTree> layout_tree;
         std::optional<paint::DisplayList> display_list;
+        std::vector<paint::PaintItemMeta> painted_meta;   // last painted frame's 40-B summaries
+        std::vector<paint::PaintItemMeta> spare_meta;     // capacity-reusing shadow buffer
+        uint64_t dl_generation = 0;
         int dl_width = 0;
         int dl_height = 0;
+        paint::Bitmap frame;
+        int frame_w = 0;
+        int frame_h = 0;
+        bool frame_full_page = false;
+        bool frame_valid = false;
+        double frame_scroll_y = 0.0;
+        uint64_t painted_dl_generation = 0;
         DirtyHint dirty = DirtyHint::kLayout;
         dom::NodeId inline_style_lca = dom::kNullNode;
         bool inline_style_only = false;

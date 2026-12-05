@@ -60,10 +60,15 @@ struct IncrementalResult {
     uint64_t incremental_restyles_on_color = 0;
     double single_color_total_ms = 0.0;  // one element's inline color change + render
     double single_color_style_ms = 0.0;
+    double single_color_raster_ms = 0.0;
+    double single_damage_ms = 0.0;
+    double single_color_dl_ms = 0.0;
+    uint64_t single_dirty_rasters = 0;
     uint64_t single_relayouts = 0;
     uint64_t single_incremental_restyles = 0;
     double noop_100_writes_ms = 0.0;     // 100 identical inline style writes + render
     uint64_t noop_style_builds = 0;      // MUST be 0
+    uint64_t noop_rasterizations = 0;    // 0 when retained frame is still valid
 };
 
 IncrementalResult run_incremental_color_bench(std::string_view name, std::string_view html,

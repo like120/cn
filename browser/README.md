@@ -191,7 +191,8 @@ CLI 用法：
    - **事件与事件循环**：支持 window→target 捕获、`AT_TARGET` 先捕获后冒泡、向上冒泡、`once`/`capture`/`passive`、分发中移除跳过与新增快照语义、`handleEvent` 对象；内联 `on*` 属性按 `document → form? → element` 对象环境链编译，返回 `false` 触发 `preventDefault()`。每次脚本与监听器返回后执行微任务检查点；`setTimeout`/`setInterval`/`queueMicrotask`/`performance.now()` 全部由**虚拟时钟**驱动；`<script async/defer>` 按文档顺序同步执行，无 XHR/`fetch()`。
    - **Tab 历史与增量管线**：
      - 跨文档导航创建独立 `Page`（DOM + 独立 `js::Vm` realm）；`back()`/`forward()` 直接切换存活 `Page`，完整保留 JS 堆与 DOM（不重新请求，不模拟 bfcache 淘汰/`pagehide`/`pageshow`）。同文档 `#fragment` 与 `pushState`/`replaceState` 原地更新当前条目 URL 并触发 `hashchange`/滚动，不复制独立 realm。
-     - 三级脏标记：结构/文本变更 → `kLayout`；属性/类名/动态伪类 → `kStyle`；纯滚动仅平移缓存 Display List 重新光栅化。
+     - 三级脏标记：结构/文本变更 → `kLayout`；属性/类名/动态伪类 → `kStyle`；纯滚动不改动 Display List，通过 `RenderView::offset_y = -scroll_y` 零拷贝重绘保留帧（Phase 10.6 起不再深拷贝平移整条 Display List）。
+     - **保留帧表面、双哈希脏矩形差分与零拷贝渲染（Phase 10.6）**：每个 `Page` 持有容量复用的 `Bitmap frame`；`Tab::render_ref()` 返回帧表面的只读引用（`Tab::render()` 保持按值拷贝兼容），尺寸/滚动/DisplayList 均未变或视觉差分为空时直接命中缓存（0 次光栅化）。DisplayList 在 `push` 时同步生成 40 B `PaintItemMeta`（紧包围盒 + 双 64-bit 字段哈希 + 栈/多边形原点敏感标志），仅 DisplayList 变化时以 LCP/LCS 收敛变更区间、按组作用域合并旧/新脏盒（面积超过画面 45% 或结构失配回退全帧），随后仅在脏矩形内清空并以 `meta` 预剔除重放，与全量重绘逐像素一致。
      - **内联样式 LCA 子树就地重算（Phase 10.2）**：同一轮 JS 仅修改若干元素的内联 `style`（`style.xxx` / `setProperty` / `cssText` / `setAttribute("style", ...)`）时，累积这些元素的最近公共祖先（LCA），复用缓存的 `AuthorStyles`（`RuleSet`），在现有 `StyleTree` 上仅就地重算 LCA 子树（`restyle_subtree_in_place`），并与全量路径共用同一套布局输入精确比对（`same_text_layout_inputs` / `same_element_layout_inputs`）：布局输入不变则跳过重排，变化则重排。当作者样式表含 `[style]` 选择器、子树内任一节点 `display:none` 剪枝状态翻转、混杂非内联变更，或存在未经 `DomBindings` 通知的直接 C++ DOM 变更（由 `Document::mutation_epoch()` 捕获）时，安全回退为全量重建；对完全同值的重复写入直接短路（0 次样式构建）。尚未实现增量局部重排（几何变化仍整树重排）。
      - 脚本/监听器内触发的导航按回调深度延迟至最外层 JS 栈退出后执行（避免栈上 `Page` 自毁），连续脚本导航上限 16 跳防死循环。
 
@@ -276,3 +277,45 @@ large 页增量更新（同次 best-of-5）：全部价格变色 **199.44 → 11
 | large | 198.39 | **183.05** | **17.96×** | 47.47 → 32.31 | 10.28 → 8.60 | 逐位一致 (`0xaa77f257` / `0x9f96c850f5e42987`) |
 
 large 页存活 Tab 增量更新（10.4 → 10.5）：全部价格变色 **113.03 → 85.46 ms**（其中 DisplayList 重建 **18.97 → 6.43 ms**，−66.1%，0 次重排）；单节点变色 **35.36 → 20.56 ms**（样式 **0.017 ms**，其余主要为 DisplayList 重建与全画布光栅化）；100 次同值写入 **18.08 → 14.47 ms**。下一阶段（10.6）针对单节点/局部变色仍需整条 DisplayList 重建（~4–6 ms）与整帧 1280×2400 光栅化（~15–18 ms）以及滚动时整条 DisplayList 深拷贝进行脏矩形与零拷贝滚动优化。
+
+### Phase 10.6 保留帧表面、双哈希元数据脏矩形、零拷贝滚动与原地 DisplayList 重建
+
+依据 10.5 末尾热点：存活 Tab 上即使只改一个 `.price` 颜色，仍需重建整条 DisplayList（~6.4 ms）并重新分配 + 全画布光栅化 1280×2400 帧（~14 ms，单节点合计 **20.56 ms**，100 次同值写入 + 一次 `render()` 仍需 **14.47 ms**）；滚动时还会深拷贝整条 DisplayList（~53k 项，含字符串）逐项平移 `y`。
+
+- **保留帧表面与零拷贝读取**：
+  - `Bitmap::reset(w, h, clear)` 在容量足够时原地 `resize` 并复用底层缓冲，避免每帧 12.29 MiB（全页更大）`mmap`/`munmap` 与内核清零缺页；新增 `Bitmap::clear_rect` 按整行/子行 4 字节模式填充仅清理脏矩形。
+  - `Page` 持久持有 `frame` + `painted_meta`/`spare_meta` 乒乓快照（复制进上一帧留下的空闲容量再 `swap`，稳态 0 次堆分配），以 `dl_generation` + 尺寸 + `full_page` + 有效滚动量判定缓存命中。
+  - 新增 `Tab::render_ref(full_page)` 返回 `const Bitmap&`（`render()` 仍按值返回拷贝，`save_png` 与基准直接读取引用并复用 `thread_local` 像素导出缓冲）。无变更再次渲染、或元数据差分为空（如仅改动未参与绘制的字段 / 完全被裁剪的内容）时 0 次光栅化（`Stats::cached_frame_hits`）。
+- **零拷贝滚动（`RenderView`）**：`render_display_list` 接受 `RenderView{offset_y, clip_to_rect, clip_x0..y1}`，直接在光栅入口以 `dy = offset_y` 平移图元并映射整数像素对齐偏移；滚动不再复制或改写 DisplayList。
+- **融合式 40 B `PaintItemMeta` 与双哈希 LCP/LCS 脏矩形**：
+  - `DisplayList::push` 内联调用 `summarize`，在发射图元的同一遍内计算紧整数包围盒（无 libm 的 `fast_floor_i32`/`fast_ceil_i32`，文本含字形余量、列表标记/破图指示使用实际 32 边形/对角线范围）以及双 64-bit FNV 字段哈希（`h1` 几何/字体/文本指针与长度，`h2` 颜色/边框/透明度等）；`kMetaStackOp`/`kMetaStackPush`/`kMetaOriginPoly` 与哈希挤入 `flags` 高位（`h1`/`h2` 偏移后仍保持 40 B）。删除旧第二 `DisplayList` 拷贝（large 页省约 10 MB 与 53k 次字符串/图元拷贝）。
+  - `compute_meta_damage(prev_meta, next_dl, fonts, w, h, offset_y)`：尺寸或项数不一致回退全帧；否则双哈希比对求公共前缀 `lcp` 与后缀 `lcs`，中段 `[lcp, n-lcs)` 若不含栈操作则直接折叠旧/新包围盒，若含 `kPushClip`/`kBeginOpacity`/弹栈则对整条列表做一次线性组扫描（覆盖公共后缀中未变但属于变化组的子项），把每个开启作用域的子项并集计入组盒；栈深/类型失配安全回退全帧。
+  - 面积 `>= 45%` 画面时回退全帧；滚动（`offset_y` 非整像素或裁剪原点移动）时若中段涉及斜边多边形/列表标记等 `origin` 敏感图元（或未加载字体时的文本度量）同样回退全帧，保证扫描线起点 `floor(max(min_y, clip.y0))` 与多边形相位逐位一致；`kFillRect`/`kDrawLine` 已证明整数裁剪不变，无需回退。
+  - 光栅前先用 `PaintItemMeta` 包围盒与脏矩形求交剔除（`render_display_list` 对 `kBeginOpacity` 从 `layer_pool` 取离屏缓冲并 `reset` 复用容量，局部帧仅 `clear_rect` 清理组基底区域）。
+  - `DisplayList::begin_rebuild(reserve)` / `finish_rebuild()` 原地覆盖旧槽位（复用 `DisplayItem::text` 堆容量并跳过 5 万+ 次析构/构造往返），`ensure_layout` 重排后同样保留 DisplayList 容量。
+- **随机对拍暴露并修复的三个真实边界问题**（均有回归覆盖）：
+  1. **`Canvas::blit_mask` 空裁剪 1px 越界读写**：`Rect::intersect` 对不相交矩形返回位于 `(max(x), max(y))` 的零宽/高矩形，其小数坐标经 `floor..ceil` 会张成 1 像素跨度并在位图外 `blend_pixel`（Debug ASan 在旧测试中偶发捕获，取决于向量容量）。现统一 `if (vis.is_empty()) return;` 并将跨度钳制到位图边界（对一切非空合法裁剪为恒等操作）；`composite_bitmap` 同样增加空裁剪早退。
+  2. **仅组属性（`opacity` / `clip`）变化时组盒为空**：`kBeginOpacity`/`kPushClip` 自身包围盒为空，旧/新子项未变时位于公共后缀，仅扫描中段会漏算组盒。现遇栈操作即全列表累积开启组盒。
+  3. **交叉/不平衡裁剪-透明度流穿透脏矩形**：根画布原以 `push_clip(view_clip)` 注入脏区，若流中 `kPopClip` 多于 `kPushClip`（或与 `kBeginOpacity`/`kEndOpacity` 交叉）会弹掉脏区裁剪并把离屏未清理区域合成到脏区外。现 `Canvas` 增加不可弹出的 `base_clip_`（`set_base_clip`，栈空 `pop_clip` 回到 `base_clip_` 而非整幅），且 `kEndOpacity` 合成时临时压入组的 `base_clip`；对正常平衡嵌套流每步恒等，对任意畸形流可归纳保证脏区外零写入、脏区内与全量渲染逐字节一致。同时在 `DisplayItem::rect` 注释中明确文本项行片段盒契约（全量光栅剔除与 `meta` 共同依赖该盒包住整段文本推进宽度）。
+- **遥测与回归测试（+5 项）**：新增 `PipelineProfile::damage_diff_ms`（`rasterize_ms` 子项）、`Tab::Stats::{cached_frame_hits, dirty_rect_rasters}`，基准 MD/JSON 输出 `single DL / single dmg / single raster / single partial / no-op rasters` 及顶层 `"incremental"` 数组。新增 `Bitmap reset/clear_rect`（含收缩-增长容量复用与 2309 项子矩形校验）、`render_ref` 缓存/失效语义、零拷贝滚动（与同滚动量新 Tab 视口及全页渲染逐像素一致）、真实 DOM 20 步对抗序列（opacity/border/visibility/class/DOM 结构/重排回退，173 项逐像素对拍）以及 90 轮 × 3 模式（含整像素/半像素滚动与交叉/不平衡栈）随机 DisplayList 差分对拍。Release `-O3 -Werror`（0 警告）与 Debug ASan/UBSan + `_GLIBCXX_ASSERTIONS` 均 **135 passed / 0 failed / 8979 assertions**，`make RELEASE=1 demos` rc=0。
+
+以下为 1280×2400 `--runs=9`（`bench-results/phase10-6-final.{md,json}`，best-of-9，`tools/verify_bench.py` 全部 `crc=OK hash=OK`）。注：共享 2-vCPU 宿主机存在明显邻居争用窗口，large 初始加载中未改动的 `style`/`raster` 同步上涨；因此同时给出与 10.5（`c599226` 独立构建）**6 轮交错 A/B（各 `--runs=3`，12 次运行 CRC/hash 全部逐位一致）逐项最小值**：
+
+| 页面 | 10.5 引擎总耗时 (ms) | 10.6 `--runs=9` (ms) | 10.6 交错 A/B min (ms) | 相对最初基线（按 A/B min） | pixel_crc32 / layout_hash |
+|---|---:|---:|---:|---:|---|
+| small | 32.81 | 31.84 | — | 7.53× | `0x8033f29e` / `0xb3813fc8a5431a90` |
+| medium | 64.49 | 61.62 | — | 5.99× | `0xa00510af` / `0x300df05094d79f7c` |
+| large | 183.05 | 196.48（争用窗口） | 187.72（10.5 同窗 187.10） | **17.51×** | `0xaa77f257` / `0x9f96c850f5e42987` |
+
+初始加载中 `summarize` 已融合进 `push`（无第二遍扫描），large `display_list` 交错最小值 8.50 → 9.39 ms（+0.89 ms，占总初始耗时 <0.5%），用以换取后续每次局部更新省掉整帧光栅化与第二次 DisplayList 拷贝。
+
+large 页存活 Tab 增量更新（10.5 `--runs=9` vs 10.6 6 轮交错 A/B min / `--runs=9`）：
+
+| 指标 (large) | 10.5 | 10.6 A/B min | 10.6 `--runs=9` | 变化 |
+|---|---:|---:|---:|---|
+| 单节点变色总耗时（JS + restyle + DL + 光栅） | 20.562 ms | **9.073 ms** | 11.086 ms | **2.27×** 加速（A/B min） |
+| — 单节点样式+规则 | 0.017 ms | 0.020 ms | 0.022 ms | LCA 就地重算，0 次重排 |
+| — 单节点 DisplayList 原地重建 | 未单列（同页 DL 6.425 ms） | 6.872 ms | 8.381 ms | 融合 `summarize`，复用槽位/字符串容量 |
+| — 单节点光栅化（含差分） | 未单列（全帧，按同页 DL 折算 ~14.1 ms） | **0.976 ms** | 1.200 ms | **~14.4×**，仅重绘约 248×101 脏矩形 |
+| — ↳ 其中 `damage_diff` | — | 0.364 ms | 0.424 ms | 约 5.3 万项双哈希 LCP/LCS |
+| 100 次同值写入 + `render_ref` | 14.470 ms | **0.310 ms** | 0.374 ms | **46.7×**（0 样式构建，0 光栅化） |

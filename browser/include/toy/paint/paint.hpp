@@ -44,6 +44,9 @@ struct TextPaintStyle {
 
 struct DisplayItem {
     PaintOp op = PaintOp::kFillRect;
+    // Item bounds. For kDrawText this is the line fragment box spanning
+    // [pen_x .. pen_x + measured_run_advance] (as emitted from LayoutBox::border_box); both
+    // viewport culling and PaintItemMeta bounds rely on it enclosing the glyph run.
     layout::Rect rect{};
     layout::EdgeSizes widths{};
     style::Edges<style::BorderStyle> border_styles{};
@@ -62,16 +65,70 @@ struct PaintOptions {
     bool draw_debug_boxes = false;
 };
 
+enum PaintMetaFlags : uint8_t {
+    kMetaStackOp = 1 << 0,       // clip/opacity push/pop — must always execute in order
+    kMetaOriginPoly = 1 << 1,    // slanted/curved polygons (border miters, circles, img cross)
+    kMetaStackPush = 1 << 2,     // stack op that opens a scope (PushClip / BeginOpacity)
+};
+
+// Structure-of-arrays per-item paint summary (40 B vs ~208 B DisplayItem). Lets damage diff
+// and clipped raster culling scan one compact sequential stream without pulling 10+ MiB of
+// cold DisplayItems (or chasing their strings/shared_ptrs) through cache.
+// (h1, h2) is a 128-bit content fingerprint over every rendered scalar + full text bytes +
+// full font-family bytes — completely independent of heap addresses and SSO reuse.
+struct PaintItemMeta {
+    int32_t x0 = 0, y0 = 0, x1 = 0, y1 = 0;  // conservative doc-space painted bounds
+    uint64_t h1 = 0, h2 = 0;                 // 128-bit content fingerprint
+    uint32_t flags = 0;
+};
+
 class DisplayList {
 public:
     std::vector<DisplayItem> items;
+    std::vector<PaintItemMeta> meta;
     int width = 0;
     int height = 0;
     css::Color canvas_color = css::Color{255, 255, 255, 255};
 
-    void push(DisplayItem&& item) { items.push_back(std::move(item)); }
-    void push(const DisplayItem& item) { items.push_back(item); }
+    void clear() {
+        items.clear();
+        meta.clear();
+        write_idx_ = 0;
+        rebuilding_ = false;
+    }
+    // Starts an in-place rebuild that overwrites existing slots (reusing std::string heap
+    // buffers and skipping 50k+ destructor/constructor round-trips on incremental repaints).
+    void begin_rebuild(size_t reserve_items);
+    void finish_rebuild();
+    bool has_meta() const noexcept { return !rebuilding_ && meta.size() == items.size(); }
+    void push(DisplayItem&& item) {
+        const PaintItemMeta m = summarize(item);
+        if (rebuilding_ && write_idx_ < items.size()) {
+            meta[write_idx_] = m;
+            items[write_idx_] = std::move(item);
+        } else {
+            meta.push_back(m);
+            items.push_back(std::move(item));
+        }
+        ++write_idx_;
+    }
+    void push(const DisplayItem& item) {
+        const PaintItemMeta m = summarize(item);
+        if (rebuilding_ && write_idx_ < items.size()) {
+            meta[write_idx_] = m;
+            items[write_idx_] = item;
+        } else {
+            meta.push_back(m);
+            items.push_back(item);
+        }
+        ++write_idx_;
+    }
     std::string to_debug_string() const;
+
+private:
+    static PaintItemMeta summarize(const DisplayItem& item);
+    size_t write_idx_ = 0;
+    bool rebuilding_ = false;
 };
 
 // CSS 2.2 Appendix E (non-positioned, float-free subset):
@@ -87,9 +144,40 @@ DisplayList build_display_list(const layout::LayoutTree& tree, int viewport_widt
 void build_display_list_into(const layout::LayoutTree& tree, int viewport_width,
                              int viewport_height, DisplayList& out, const PaintOptions& opts = {});
 
+// View transform + optional integer device-pixel damage clip for retained-frame rendering.
+// `offset_y` is added to document-space Y (i.e. -scroll_y); x + (-s) is IEEE-754 identical
+// to x - s used by the old DisplayList-copying scroll path.
+// Integer device-pixel damaged region between two DisplayLists in target space.
+// `full == true` requests a full-surface repaint; `empty()` means zero pixel changes.
+struct DamageRect {
+    int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    bool full = true;
+    bool empty() const { return !full && (x1 <= x0 || y1 <= y0); }
+};
+
+// Diffs previously painted `prev` against `next` and returns a conservative integer device
+// clip rect whose clear + clipped full-list replay is bit-exact to a full-surface repaint.
+// Polygon/circle/fractional-rect items straddling the damage boundary are folded into the
+// rect so rasterize_edges_span's (edge - origin) sees identical origins to a full repaint.
+DamageRect compute_display_list_damage(const DisplayList& prev, const DisplayList& next,
+                                       const FontManager& fonts, int target_w, int target_h,
+                                       double offset_y = 0.0);
+// Shadow-metadata overload: diffs previously painted `prev_meta` against `next` without
+// keeping a second full DisplayList alive. Equal item count uses exact per-index bounds;
+// any count change conservatively requests a full-frame repaint.
+DamageRect compute_meta_damage(const std::vector<PaintItemMeta>& prev_meta,
+                               const DisplayList& next, const FontManager& fonts,
+                               int target_w, int target_h, double offset_y = 0.0);
+
+struct RenderView {
+    double offset_y = 0.0;
+    bool clip_to_rect = false;
+    int clip_x0 = 0, clip_y0 = 0, clip_x1 = 0, clip_y1 = 0;
+};
+
 // Executes a display list onto `target` using TrueType glyph rasterization.
 void render_display_list(const DisplayList& list, Bitmap& target, FontManager& fonts,
-                         GlyphCache* cache = nullptr);
+                         GlyphCache* cache = nullptr, const RenderView& view = {});
 
 // One-shot convenience: LayoutTree -> premultiplied RGBA8 Bitmap.
 Bitmap render_page(const layout::LayoutTree& tree, int viewport_width, int viewport_height,

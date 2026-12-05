@@ -3,6 +3,7 @@
 // pipeline telemetry, GC worklist reuse, and benchmark determinism.
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <iomanip>
@@ -1093,4 +1094,446 @@ TEST_CASE("layout/paint: build_*_into reuse capacity & match fresh builds after 
     CHECK_EQ(reused.items.data(), buf);
     CHECK_EQ(reused.items.capacity(), cap);
     CHECK_EQ(reused.to_debug_string(), debug_a);
+}
+
+TEST_CASE("paint: Bitmap reset reuses pixel capacity and clear_rect touches only sub-rect") {
+    using namespace toy;
+    using css::Color;
+    const Color red{200, 10, 20, 255};
+    const Color green{0, 180, 40, 255};
+    const Color blue{0, 0, 255, 255};
+    paint::Bitmap bmp(64, 48, red);
+    const auto* base = bmp.premul_pixels().data();
+    const size_t cap = bmp.premul_pixels().capacity();
+
+    bmp.reset(32, 24, green);
+    CHECK_EQ(bmp.width(), 32);
+    CHECK_EQ(bmp.height(), 24);
+    CHECK_EQ(bmp.premul_pixels().data(), base);
+    for (size_t i = 0; i < bmp.premul_pixels().size(); i += 4) {
+        CHECK((bmp.premul_pixels()[i] == 0 && bmp.premul_pixels()[i + 1] == 180 &&
+               bmp.premul_pixels()[i + 2] == 40 && bmp.premul_pixels()[i + 3] == 255));
+    }
+
+    bmp.clear_rect(4, 4, 12, 8, blue);
+    for (int y = 0; y < 24; ++y) {
+        for (int x = 0; x < 32; ++x) {
+            const size_t i = (static_cast<size_t>(y) * 32 + static_cast<size_t>(x)) * 4;
+            const bool inside = x >= 4 && x < 12 && y >= 4 && y < 8;
+            CHECK_EQ(bmp.premul_pixels()[i + 1], inside ? 0 : 180);
+            CHECK_EQ(bmp.premul_pixels()[i + 2], inside ? 255 : 40);
+        }
+    }
+    // Out-of-range & empty rects are no-ops; regrowing within 64x48 retains allocation.
+    bmp.clear_rect(-5, -5, 0, 0, red);
+    bmp.clear_rect(50, 50, 100, 100, red);
+    bmp.reset(64, 48, red);
+    CHECK_EQ(bmp.premul_pixels().data(), base);
+    CHECK_EQ(bmp.premul_pixels().capacity(), cap);
+}
+
+TEST_CASE("tab: render_ref caches clean frames and owned render() copies without draining") {
+    using namespace toy;
+    const auto page = browser::generate_bench_page(browser::BenchScale::kSmall);
+    auto tab = make_tab(1280, 800);
+    REQUIRE(tab.load_html(page.html, "https://bench.local/"));
+    const paint::Bitmap& f0 = tab.render_ref(false);
+    const auto* surf = f0.premul_pixels().data();
+    const auto copy0 = f0.premul_pixels();
+    const auto r0 = tab.stats().rasterizations;
+    const auto d0 = tab.stats().display_list_builds;
+    const auto h0 = tab.stats().cached_frame_hits;
+
+    const paint::Bitmap& f1 = tab.render_ref(false);
+    CHECK_EQ(f1.premul_pixels().data(), surf);
+    CHECK_EQ(tab.stats().rasterizations, r0);
+    CHECK_EQ(tab.stats().display_list_builds, d0);
+    CHECK_EQ(tab.stats().cached_frame_hits, h0 + 1);
+
+    // Establish an inline color once, then rewriting the identical value must not invalidate
+    // style, display list, or the retained frame.
+    REQUIRE(tab.eval("const el = document.querySelector('.price');"
+                     "el.style.color = getComputedStyle(el).color;").ok);
+    (void)tab.render_ref(false);
+    const auto r_after_prime = tab.stats().rasterizations;
+    const auto d_after_prime = tab.stats().display_list_builds;
+    REQUIRE(tab.eval("const el = document.querySelector('.price');"
+                     "el.style.color = getComputedStyle(el).color;").ok);
+    (void)tab.render_ref(false);
+    CHECK_EQ(tab.stats().rasterizations, r_after_prime);
+    CHECK_EQ(tab.stats().display_list_builds, d_after_prime);
+
+    // Owned render() returns an independent copy; retained surface stays intact & cached.
+    paint::Bitmap owned = tab.render(false);
+    CHECK(owned.premul_pixels().data() != surf);
+    CHECK(owned.premul_pixels() == copy0);
+    CHECK_EQ(tab.stats().rasterizations, r_after_prime);
+    const paint::Bitmap& f2 = tab.render_ref(false);
+    CHECK_EQ(f2.premul_pixels().data(), surf);
+    CHECK_EQ(tab.stats().rasterizations, r_after_prime);
+    CHECK(tab.stats().cached_frame_hits >= h0 + 3);
+}
+
+TEST_CASE("tab: zero-copy scroll re-render matches full-page rows and fresh-tab fractional scroll") {
+    using namespace toy;
+    const auto page = browser::generate_bench_page(browser::BenchScale::kMedium);
+    auto tab = make_tab(800, 500);
+    REQUIRE(tab.load_html(page.html, "https://bench.local/"));
+    const auto initial_top = tab.render_ref(false).premul_pixels();
+    const auto dl0 = tab.stats().display_list_builds;
+    const auto r0 = tab.stats().rasterizations;
+
+    REQUIRE(tab.scroll_to(137.0));
+    const paint::Bitmap& scrolled = tab.render_ref(false);
+    CHECK_EQ(tab.stats().display_list_builds, dl0);  // scroll never rebuilds DisplayList
+    CHECK_EQ(tab.stats().rasterizations, r0 + 1);
+
+    auto fresh137 = make_tab(800, 500);
+    REQUIRE(fresh137.load_html(page.html, "https://bench.local/"));
+    REQUIRE(fresh137.scroll_to(137.0));
+    CHECK(scrolled.premul_pixels() == fresh137.render(false).premul_pixels());
+
+    const paint::Bitmap& full = tab.render_ref(true);
+    auto fresh_full_tab = make_tab(800, 500);
+    REQUIRE(fresh_full_tab.load_html(page.html, "https://bench.local/"));
+    CHECK(full.premul_pixels() == fresh_full_tab.render(true).premul_pixels());
+
+    // Back to top via zero-copy offset matches the initial viewport snapshot byte-for-byte.
+    REQUIRE(tab.scroll_to(0.0));
+    const paint::Bitmap& top = tab.render_ref(false);
+    CHECK(top.premul_pixels() == initial_top);
+    CHECK_EQ(tab.stats().display_list_builds, dl0);
+
+    // Fractional scroll: retained re-render must equal a fresh tab's first render exactly.
+    REQUIRE(tab.scroll_to(42.5));
+    const paint::Bitmap& frac_retained = tab.render_ref(false);
+    auto fresh = make_tab(800, 500);
+    REQUIRE(fresh.load_html(page.html, "https://bench.local/"));
+    REQUIRE(fresh.scroll_to(42.5));
+    const paint::Bitmap frac_fresh = fresh.render(false);
+    CHECK(frac_retained.premul_pixels() == frac_fresh.premul_pixels());
+}
+
+TEST_CASE("tab: retained dirty-rect repaints are pixel-identical to fresh oracle across mutations") {
+    using namespace toy;
+    const std::string html = R"HTML(<!doctype html><html><head><style>
+      body { margin: 0; font: 14px/1.37 "DejaVu Sans", sans-serif; background: #fff; }
+      #outer { margin: 13.4px 0 0 17.6px; width: 560.5px; padding: 9.3px;
+               border: 3px dashed #334155; background: #f8fafc; }
+      .card { margin: 7.6px 5.2px; padding: 6.4px; border: 2px solid #0ea5e9;
+              background: #ffffff; overflow: hidden; width: 240.3px; height: 78.7px; }
+      #c2 { border-style: double; border-width: 4px; opacity: 0.72; }
+      #c3 { border-style: groove; border-width: 3px; width: 480.7px; }
+      .price { font-weight: 700; color: #111827; }
+      .right-edge { margin-left: 190.2px; }
+      .bottom-edge { display: block; margin-top: 18.3px; }
+      ul { margin: 4.5px 0; padding-left: 22.4px; }
+      li.c { list-style-type: circle; }
+      .deco { text-decoration: underline; }
+      .alt .price { color: #b91c1c; }
+    </style></head><body>
+      <div id="outer">
+        <div class="card" id="c1"><span class="price" id="p1">$19.99</span>
+          <span class="right-edge price" id="p2">R</span><span class="bottom-edge" id="p3">Bottom</span></div>
+        <div class="card" id="c2"><span class="deco" id="d1">Fancy <b>inline</b> deco</span>
+          <ul><li id="m1">disc</li><li class="c" id="m2">circle</li></ul></div>
+        <div class="card" id="c3"><img id="im" src="missing.png" width="90" height="40">
+          <span id="bg_target">target</span></div>
+      </div>
+    </body></html>)HTML";
+
+    auto retained = make_tab(640, 480);
+    auto fresh_oracle = [&]() {
+        browser::TabOptions o;
+        o.viewport_width = 640;
+        o.viewport_height = 480;
+        o.shared_fonts = shared_test_fonts();
+        return std::make_unique<browser::Tab>(o);
+    };
+    auto oracle = fresh_oracle();
+    REQUIRE(retained.load_html(html, "https://t.local/"));
+    REQUIRE(oracle->load_html(html, "https://t.local/"));
+    (void)retained.render_ref(false);
+
+    const std::vector<std::string> scripts = {
+        "document.getElementById('p1').style.color = '#dc2626';",
+        "document.getElementById('p2').style.color = '#059669';",
+        "document.getElementById('p3').style.color = '#7c3aed';",
+        "document.getElementById('bg_target').style.backgroundColor = 'rgba(250, 204, 21, 0.6)';",
+        "document.getElementById('bg_target').style.backgroundColor = 'rgba(14, 165, 233, 0.6)';",
+        "document.getElementById('outer').style.borderColor = '#e11d48';",
+        "document.getElementById('outer').style.borderStyle = 'dotted';",
+        "document.getElementById('outer').style.borderStyle = 'solid';",
+        "document.getElementById('c2').style.opacity = '0.41';",
+        "document.getElementById('c1').style.opacity = '0.55';",
+        "document.getElementById('c1').style.opacity = '1';",
+        "document.getElementById('m2').style.color = '#9333ea';",
+        "document.getElementById('m2').style.visibility = 'hidden';",
+        "document.getElementById('m2').style.visibility = 'visible';",
+        "document.getElementById('d1').style.color = '#b45309';",
+        "document.getElementById('d1').style.textDecoration = 'line-through';",
+        "document.getElementById('outer').className = 'alt';",
+        "document.getElementById('p1').textContent = '$24.50';",
+        "document.getElementById('outer').className = '';",
+        "document.getElementById('c2').style.opacity = '0.72';",
+    };
+
+    const auto d0 = retained.stats().dirty_rect_rasters;
+    for (size_t step = 0; step < scripts.size(); ++step) {
+        auto r1 = retained.eval(scripts[step]);
+        auto r2 = oracle->eval(scripts[step]);
+        REQUIRE(r1.ok);
+        REQUIRE(r2.ok);
+        // Rebuild oracle from scratch (fresh load + all scripts up to step) so its render
+        // can never reuse any retained state from earlier steps.
+        if (step % 3 == 2) {
+            oracle = fresh_oracle();
+            REQUIRE(oracle->load_html(html, "https://t.local/"));
+            for (size_t k = 0; k <= step; ++k) REQUIRE(oracle->eval(scripts[k]).ok);
+        }
+        const paint::Bitmap& got = retained.render_ref(false);
+        const paint::Bitmap want = oracle->render(false);
+        REQUIRE_EQ(got.width(), want.width());
+        REQUIRE_EQ(got.height(), want.height());
+        if (got.premul_pixels() != want.premul_pixels()) {
+            for (size_t i = 0; i < got.premul_pixels().size(); i += 4) {
+                if (std::memcmp(got.premul_pixels().data() + i, want.premul_pixels().data() + i, 4) != 0) {
+                    const size_t px = i / 4;
+                    std::fprintf(stderr, "step %zu first pixel diff at (%zu, %zu)\n", step,
+                                 px % 640, px / 640);
+                    break;
+                }
+            }
+            CHECK(false);
+            return;
+        }
+        // Repeat render without changes is served from retained frame cache.
+        (void)retained.render_ref(false);
+        CHECK(retained.render_ref(false).premul_pixels() == want.premul_pixels());
+    }
+    CHECK(retained.stats().dirty_rect_rasters > d0);
+    CHECK(retained.stats().cached_frame_hits > 0);
+}
+
+TEST_CASE("paint: compute_meta_damage + clipped replay matches full render on randomized scenes") {
+    using namespace toy;
+    auto& fonts = *shared_test_fonts();
+    paint::GlyphCache cache;
+    constexpr int kW = 160, kH = 120;
+    const css::Color bg{255, 255, 255, 255};
+    uint64_t rng = 0x123456789abcdef0ULL;
+    auto next_u = [&]() {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        return static_cast<uint32_t>(rng >> 32);
+    };
+    auto coord = [&]() {
+        static constexpr double kFrac[6] = {0.0, 0.1, 0.25, 0.5, 0.7, 0.125};
+        return static_cast<double>(static_cast<int>(next_u() % 175) - 10) +
+               kFrac[next_u() % 6];
+    };
+    auto color = [&]() {
+        return css::Color{static_cast<uint8_t>(next_u() & 255),
+                          static_cast<uint8_t>(next_u() & 255),
+                          static_cast<uint8_t>(next_u() & 255),
+                          static_cast<uint8_t>(96 + (next_u() % 160))};
+    };
+    const std::vector<std::string> words = {"$19.99", "Sale", "Agj", "xy", "Price"};
+    const style::BorderStyle kStyles[6] = {
+        style::BorderStyle::kSolid,  style::BorderStyle::kDashed, style::BorderStyle::kDotted,
+        style::BorderStyle::kDouble, style::BorderStyle::kGroove, style::BorderStyle::kInset};
+
+    size_t partial_hits = 0, empty_hits = 0, full_fallbacks = 0;
+    for (int round = 0; round < 90; ++round) {
+        std::vector<paint::DisplayItem> seq;
+        const bool sparse = (round % 2 == 0);  // sparse -> partial rects; dense -> >45% full fallback
+        int clip_depth = 0, op_depth = 0;
+        const int item_budget = sparse ? 12 : 28;
+        for (int n = 0; n < item_budget; ++n) {
+            const uint32_t pick = next_u() % 10;
+            if (pick == 0 && clip_depth < 2) {
+                paint::DisplayItem it;
+                it.op = paint::PaintOp::kPushClip;
+                it.rect = layout::Rect{coord(), coord(),
+                                       sparse ? 20.0 + (next_u() % 45) : 30.0 + (next_u() % 100),
+                                       sparse ? 16.0 + (next_u() % 35) : 25.0 + (next_u() % 70)};
+                seq.push_back(it);
+                ++clip_depth;
+            } else if (pick == 1 && clip_depth > 0) {
+                paint::DisplayItem it;
+                it.op = paint::PaintOp::kPopClip;
+                seq.push_back(it);
+                --clip_depth;
+            } else if (pick == 2 && op_depth < 1) {
+                paint::DisplayItem it;
+                it.op = paint::PaintOp::kBeginOpacity;
+                it.opacity = 0.25 + static_cast<double>(next_u() % 70) / 100.0;
+                seq.push_back(it);
+                ++op_depth;
+            } else if (pick == 3 && op_depth > 0) {
+                paint::DisplayItem it;
+                it.op = paint::PaintOp::kEndOpacity;
+                seq.push_back(it);
+                --op_depth;
+            } else {
+                paint::DisplayItem it;
+                const double w = sparse ? 3.0 + static_cast<double>(next_u() % 18) + 0.3 * (next_u() % 3)
+                                        : 4.0 + static_cast<double>(next_u() % 80) + 0.3 * (next_u() % 3);
+                const double h = sparse ? 3.0 + static_cast<double>(next_u() % 14) + 0.2 * (next_u() % 4)
+                                        : 4.0 + static_cast<double>(next_u() % 50) + 0.2 * (next_u() % 4);
+                it.rect = layout::Rect{coord(), coord(), w, h};
+                it.baseline = it.rect.y + h * 0.7;
+                it.color = color();
+                it.opacity = (next_u() % 4 == 0) ? 0.5 : 1.0;
+                it.font.font_size = 10.0 + static_cast<double>(next_u() % 12);
+                const uint32_t kind = next_u() % 5;
+                if (kind == 0) {
+                    it.op = paint::PaintOp::kFillRect;
+                } else if (kind == 1) {
+                    it.op = paint::PaintOp::kDrawBorder;
+                    const uint32_t bw_mod = sparse ? 3 : 5;
+                    it.widths = layout::EdgeSizes{
+                        static_cast<double>(next_u() % bw_mod), static_cast<double>(next_u() % bw_mod),
+                        static_cast<double>(next_u() % bw_mod), static_cast<double>(next_u() % bw_mod)};
+                    const auto s0 = kStyles[next_u() % 6];
+                    it.border_styles = {s0, kStyles[next_u() % 6], s0, kStyles[next_u() % 6]};
+                    it.border_colors = {color(), color(), color(), color()};
+                } else if (kind == 2) {
+                    it.op = paint::PaintOp::kDrawReplaced;
+                    const uint32_t mk = next_u() % 4;
+                    it.widths.top = mk == 3 ? 0.0
+                                            : 100.0 + static_cast<double>(
+                                                  mk == 0   ? style::ListStyleType::kDisc
+                                                  : mk == 1 ? style::ListStyleType::kCircle
+                                                            : style::ListStyleType::kSquare);
+                } else if (kind == 3) {
+                    it.op = paint::PaintOp::kDrawText;
+                    it.text = words[next_u() % words.size()];
+                    it.font.font_weight = (next_u() % 2) ? 700 : 400;
+                    // Honor DisplayItem contract: rect is the line fragment box spanning the
+                    // full measured run advance (as LayoutBox::border_box does in real IFC).
+                    it.rect.width = std::max(
+                        it.rect.width,
+                        static_cast<double>(it.text.size()) * it.font.font_size * 0.75);
+                    it.rect.height = std::max(it.rect.height, it.font.font_size * 1.2);
+                    it.baseline = it.rect.y + it.font.font_size;
+                } else {
+                    it.op = paint::PaintOp::kDrawLine;
+                    it.widths.top = 1.0 + static_cast<double>(next_u() % 3);
+                }
+                seq.push_back(std::move(it));
+            }
+        }
+        while (op_depth-- > 0) {
+            paint::DisplayItem it;
+            it.op = paint::PaintOp::kEndOpacity;
+            seq.push_back(it);
+        }
+        while (clip_depth-- > 0) {
+            paint::DisplayItem it;
+            it.op = paint::PaintOp::kPopClip;
+            seq.push_back(it);
+        }
+
+        auto build = [&](const std::vector<paint::DisplayItem>& src) {
+            paint::DisplayList dl;
+            dl.width = kW;
+            dl.height = kH;
+            dl.canvas_color = bg;
+            dl.begin_rebuild(src.size());
+            for (const auto& it : src) dl.push(it);
+            dl.finish_rebuild();
+            return dl;
+        };
+        paint::DisplayList dl_a = build(seq);
+        std::vector<paint::DisplayItem> seq_b = seq;
+        const uint32_t mode = next_u() % 6;
+        if (mode != 0) {
+            // Mutate 1-3 items while keeping the op stream & item count identical.
+            const int edits = 1 + static_cast<int>(next_u() % 3);
+            for (int e = 0; e < edits; ++e) {
+                auto& it = seq_b[next_u() % seq_b.size()];
+                switch (it.op) {
+                    case paint::PaintOp::kBeginOpacity:
+                        it.opacity = it.opacity > 0.5 ? 0.3 : 0.85;
+                        break;
+                    case paint::PaintOp::kDrawBorder:
+                        if (next_u() % 2) it.border_colors = {color(), color(), color(), color()};
+                        else it.color = color();
+                        break;
+                    case paint::PaintOp::kDrawText:
+                        if (next_u() % 2) it.text = words[next_u() % words.size()];
+                        else it.color = color();
+                        break;
+                    case paint::PaintOp::kPopClip:
+                    case paint::PaintOp::kEndOpacity:
+                        it.color = color();
+                        break;
+                    default:
+                        it.color = color();
+                        break;
+                }
+            }
+        }
+        if (mode == 5) {
+            // Also exercise item-count growth -> conservative full-frame fallback.
+            paint::DisplayItem extra;
+            extra.op = paint::PaintOp::kFillRect;
+            extra.rect = layout::Rect{3.0, 3.0, 20.0, 20.0};
+            extra.color = color();
+            seq_b.push_back(extra);
+        }
+        paint::DisplayList dl_b = build(seq_b);
+
+        const double dy = (round % 3 == 0) ? 0.0 : (round % 3 == 1 ? -17.0 : -11.5);
+        paint::RenderView full_view;
+        full_view.offset_y = dy;
+        paint::Bitmap retained(kW, kH, bg);
+        paint::render_display_list(dl_a, retained, fonts, &cache, full_view);
+        paint::Bitmap want(kW, kH, bg);
+        paint::render_display_list(dl_b, want, fonts, &cache, full_view);
+
+        const paint::DamageRect dmg = paint::compute_meta_damage(dl_a.meta, dl_b, fonts, kW, kH, dy);
+        if (dmg.empty()) {
+            ++empty_hits;
+        } else if (dmg.full) {
+            ++full_fallbacks;
+            retained.reset(kW, kH, bg);
+            paint::render_display_list(dl_b, retained, fonts, &cache, full_view);
+        } else {
+            ++partial_hits;
+            retained.clear_rect(dmg.x0, dmg.y0, dmg.x1, dmg.y1, bg);
+            paint::RenderView pv = full_view;
+            pv.clip_to_rect = true;
+            pv.clip_x0 = dmg.x0;
+            pv.clip_y0 = dmg.y0;
+            pv.clip_x1 = dmg.x1;
+            pv.clip_y1 = dmg.y1;
+            paint::render_display_list(dl_b, retained, fonts, &cache, pv);
+        }
+        if (retained.premul_pixels() != want.premul_pixels()) {
+            for (size_t i = 0; i < want.premul_pixels().size(); i += 4) {
+                if (std::memcmp(retained.premul_pixels().data() + i,
+                                want.premul_pixels().data() + i, 4) != 0) {
+                    const size_t px = i / 4;
+                    std::fprintf(stderr,
+                                 "round %d mode %u dy=%.1f dmg=(%d,%d..%d,%d full=%d) diff at "
+                                 "(%zu,%zu): got %u,%u,%u,%u want %u,%u,%u,%u\n",
+                                 round, mode, dy, dmg.x0, dmg.y0, dmg.x1, dmg.y1, int(dmg.full),
+                                 px % kW, px / kW, retained.premul_pixels()[i],
+                                 retained.premul_pixels()[i + 1], retained.premul_pixels()[i + 2],
+                                 retained.premul_pixels()[i + 3], want.premul_pixels()[i],
+                                 want.premul_pixels()[i + 1], want.premul_pixels()[i + 2],
+                                 want.premul_pixels()[i + 3]);
+                    break;
+                }
+            }
+            CHECK(false);
+            return;
+        }
+    }
+    CHECK(partial_hits >= 10);
+    CHECK(empty_hits >= 5);
+    CHECK(full_fallbacks >= 10);
 }

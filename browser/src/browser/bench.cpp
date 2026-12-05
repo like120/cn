@@ -238,7 +238,7 @@ BenchResult run_bench_once(std::string_view html, int width, int height) {
         }
     }
 
-    paint::Bitmap bmp = tab.render(false);
+    const paint::Bitmap& bmp = tab.render_ref(false);
     if (auto* st = tab.styles()) r.profile.style_nodes = st->nodes().size();
     if (auto* lt = tab.layout()) r.profile.layout_boxes = lt->boxes().size();
     if (auto* dl = tab.display_list()) r.profile.display_items = dl->items.size();
@@ -281,7 +281,7 @@ IncrementalResult run_incremental_color_bench(std::string_view name, std::string
     profile::ScopedSession session(prof);
     Tab tab(make_tab_opts(width, height));
     tab.load_html(html, "https://bench.local/");
-    (void)tab.render(false);
+    (void)tab.render_ref(false);
     out.initial_style_ms = prof.style_compute_ms;
     out.initial_layout_ms = prof.layout_ms;
 
@@ -294,7 +294,7 @@ IncrementalResult run_incremental_color_bench(std::string_view name, std::string
     auto r = tab.eval("document.querySelectorAll('li.card .price').forEach"
                       "((el, i) => { el.style.color = i % 2 ? '#0f766e' : '#b91c1c'; });");
     (void)r;
-    (void)tab.render(false);
+    (void)tab.render_ref(false);
     out.color_update_total_ms = profile::ms_since(t0);
     out.color_style_ms = color_prof.style_compute_ms + color_prof.style_rules_ms;
     out.color_display_list_ms = color_prof.display_list_ms;
@@ -309,11 +309,16 @@ IncrementalResult run_incremental_color_bench(std::string_view name, std::string
         profile::ScopedSession single_session(single_prof);
         const uint64_t lb = tab.stats().layout_builds;
         const uint64_t ir = tab.stats().incremental_restyles;
+        const uint64_t dr = tab.stats().dirty_rect_rasters;
         const auto s0 = profile::Clock::now();
         (void)tab.eval("document.querySelector('li.card .price').style.color = '#0369a1';");
-        (void)tab.render(false);
+        (void)tab.render_ref(false);
         out.single_color_total_ms = profile::ms_since(s0);
         out.single_color_style_ms = single_prof.style_compute_ms + single_prof.style_rules_ms;
+        out.single_color_raster_ms = single_prof.rasterize_ms;
+        out.single_damage_ms = single_prof.damage_diff_ms;
+        out.single_color_dl_ms = single_prof.display_list_ms;
+        out.single_dirty_rasters = tab.stats().dirty_rect_rasters - dr;
         out.single_relayouts = tab.stats().layout_builds - lb;
         out.single_incremental_restyles = tab.stats().incremental_restyles - ir;
     }
@@ -321,12 +326,14 @@ IncrementalResult run_incremental_color_bench(std::string_view name, std::string
     // 100 identical-value writes: must not invalidate style at all.
     {
         const uint64_t sb = tab.stats().style_builds;
+        const uint64_t rb = tab.stats().rasterizations;
         const auto n0 = profile::Clock::now();
         (void)tab.eval("const el = document.querySelector('li.card .price');"
                        "for (let i = 0; i < 100; i++) el.style.color = '#0369a1';");
-        (void)tab.render(false);
+        (void)tab.render_ref(false);
         out.noop_100_writes_ms = profile::ms_since(n0);
         out.noop_style_builds = tab.stats().style_builds - sb;
+        out.noop_rasterizations = tab.stats().rasterizations - rb;
     }
     return out;
 }
@@ -407,6 +414,7 @@ std::string format_bench_stage_table(const BenchResult& r) {
     subrow("layout_ifc", p.layout_ifc_ms, p.layout_ms);
     row("display_list", p.display_list_ms);
     row("rasterize", p.rasterize_ms);
+    subrow("damage_diff", p.damage_diff_ms, p.rasterize_ms);
     row("png_unpremul", p.png_unpremul_ms);
     row("png_encode", p.png_encode_ms);
     subrow("png_filter", p.png_filter_ms, p.png_encode_ms);
