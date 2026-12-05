@@ -1,4 +1,53 @@
 cmake_minimum_required(VERSION 3.22.1)
+
+# On-device builds (Code on the Go / Termux): stock NDK android.toolchain.cmake only matches
+# CMAKE_HOST_SYSTEM_NAME Linux/Darwin/Windows. When CMake reports host "Android", ANDROID_HOST_TAG
+# stays empty and CMAKE_CXX_COMPILER becomes ".../toolchains/llvm/prebuilt//bin/clang++".
+# Resolve the actually installed host-prebuilt directory before project() loads the toolchain.
+if(DEFINED CMAKE_ANDROID_NDK)
+    set(_TOY_NDK_ROOT "${CMAKE_ANDROID_NDK}")
+elseif(DEFINED ANDROID_NDK)
+    set(_TOY_NDK_ROOT "${ANDROID_NDK}")
+endif()
+if(DEFINED _TOY_NDK_ROOT AND
+   (NOT DEFINED ANDROID_HOST_TAG OR ANDROID_HOST_TAG STREQUAL "" OR
+    NOT IS_DIRECTORY "${_TOY_NDK_ROOT}/toolchains/llvm/prebuilt/${ANDROID_HOST_TAG}/bin"))
+    if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Android")
+        set(_TOY_HOST_CANDIDATES linux-aarch64 linux-x86_64)
+    elseif(CMAKE_HOST_SYSTEM_NAME STREQUAL "Darwin")
+        set(_TOY_HOST_CANDIDATES darwin-arm64 darwin-x86_64)
+    elseif(CMAKE_HOST_SYSTEM_NAME STREQUAL "Windows")
+        set(_TOY_HOST_CANDIDATES windows-x86_64)
+    else()
+        set(_TOY_HOST_CANDIDATES linux-x86_64 linux-aarch64)
+    endif()
+    file(GLOB _TOY_ALL_PREBUILTS LIST_DIRECTORIES true "${_TOY_NDK_ROOT}/toolchains/llvm/prebuilt/*")
+    list(APPEND _TOY_HOST_CANDIDATES ${_TOY_ALL_PREBUILTS})
+    list(REMOVE_DUPLICATES _TOY_HOST_CANDIDATES)
+    foreach(_TOY_CANDIDATE IN LISTS _TOY_HOST_CANDIDATES)
+        if(IS_ABSOLUTE "${_TOY_CANDIDATE}")
+            set(_TOY_PREBUILT_DIR "${_TOY_CANDIDATE}")
+        else()
+            set(_TOY_PREBUILT_DIR "${_TOY_NDK_ROOT}/toolchains/llvm/prebuilt/${_TOY_CANDIDATE}")
+        endif()
+        if(IS_DIRECTORY "${_TOY_PREBUILT_DIR}/bin" AND IS_DIRECTORY "${_TOY_PREBUILT_DIR}/sysroot")
+            get_filename_component(_TOY_HOST_TAG "${_TOY_PREBUILT_DIR}" NAME)
+            set(ANDROID_HOST_TAG "${_TOY_HOST_TAG}")
+            set(ANDROID_HOST_TAG "${_TOY_HOST_TAG}" CACHE STRING "NDK host prebuilt tag" FORCE)
+            if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Android")
+                # CMake's own Android-Determine / Determine-Compiler return early on an "Android"
+                # host ("native Android builds don't use NDK cross tools"). The NDK legacy
+                # toolchain sets clang/clang++, llvm-ar/ranlib/strip, sysroot and all flags purely
+                # from ANDROID_HOST_TAG, and does not overwrite it when host != Linux.
+                set(ANDROID_USE_LEGACY_TOOLCHAIN_FILE TRUE)
+                set(ANDROID_USE_LEGACY_TOOLCHAIN_FILE TRUE CACHE BOOL "Use self-contained NDK toolchain on Android host" FORCE)
+            endif()
+            message(STATUS "ToyBrowser: using NDK host prebuilt '${_TOY_HOST_TAG}'")
+            break()
+        endif()
+    endforeach()
+endif()
+
 project(toybrowser LANGUAGES CXX)
 
 # Repository layout: <root>/app/src/main/cpp/CMakeLists.txt -> <root>/browser

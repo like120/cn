@@ -22,7 +22,7 @@
 | 包名 / applicationId | `com.example.cn`（启动器名称：`Toy Browser`） |
 | compileSdk / targetSdk | `36` |
 | minSdk | **`26`（Android 8.0+）** —— 已与 NDK API 26 系统库做全量未定义符号闭合校验 |
-| NDK / CMake | 未硬编码版本号，自动使用本机/IDE 已安装的 NDK（已在 **NDK r27 `27.0.12077973`** + 官方 `android.toolchain.cmake` + CMake/Ninja 实测）；要求 NDK r25+（建议 r27+）、CMake 3.22.1+ |
+| NDK / CMake | 未硬编码版本号，自动使用本机/IDE 已安装的 NDK（3 ABI 全量编译已在 **NDK r27** 实测；手机端 **Code on the Go NDK r28 `28.2.13676358` + CMake 3.22.1** 的 `CMAKE_HOST_SYSTEM_NAME=Android` 宿主识别已在 `CMakeLists.txt` 的 `project()` 前自动适配，并用同版真实 CMake 3.22.1 复现验证 `Configuring/Generating done`）；要求 NDK r25+、CMake 3.22.1+ |
 | C++ STL / ABI | `ANDROID_STL=c++_static`（单个自包含 `libtoybrowser.so`，无需打包 `libc++_shared.so`）；默认 `arm64-v8a`、`armeabi-v7a`、`x86_64` **三 ABI 均已真实编译链接通过** |
 | TLS 后端 | 桌面：系统 OpenSSL 3；**Android：系统 Conscrypt `SSLSocket`（经 `ToyTlsSocket` JNI 桥，无 OpenSSL 打包依赖）** |
 
