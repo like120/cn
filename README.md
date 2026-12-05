@@ -75,7 +75,7 @@
 4. 若某站点无法打开，点右上角 **「⋮」→「加载 / TLS 诊断日志」**，可查看每一跳的 HTTP 状态、重定向链及 TLS 协议 / 加密套件 / SNI / 证书 CN / SAN / 验证错误。
 5. Release 签名（可选）：`cp release.properties.example release.properties` 并填入本机 keystore 路径与密码后执行 `./gradlew :app:assembleRelease`。切勿提交 `release.properties` 或 `*.keystore` / `*.jks`。
 
-> **若手机项目目录之前解包过 `cn.7z`**：直接把新分支 ZIP 覆盖解压到旧目录**不会删除多余文件**，会残留 `app/src/main/java/com/example/cn/ui/`（Fragment/ViewModel）与旧 `res/layout`、`res/menu`、`res/navigation`。建议解压到**全新空目录**，或先在手机上删除旧的 `app/src/main/java/com/example/cn/ui/` 与残留的模板 `res/` 子目录（构建脚本已排除 `com/example/cn/ui/**`，但清理旧目录可避免冗余资源进 APK）。
+> **关于 `com/example/cn/ui/`（Gallery/Home/SlideshowFragment）报错**：Git 分支中**不存在**这些文件。若全新下载后磁盘上仍出现它们（并伴随 `:app:processDebugNavigationResources`），说明 Code on the Go 在该目录执行了「新建项目（Navigation Drawer 模板）」脚手架。请**先在文件管理器/终端完整解压 ZIP**，再在 IDE 中选择 **Open（打开已有项目）** 指向解压目录，不要对同一路径执行 New Project；若已生成模板文件，直接删除 `app/src/main/java/com/example/cn/ui/` 即可。
 
 > **关于沙箱内的 Gradle/APK 打包**：当前云端验证沙箱仅放行 `github.com` / `pypi.org` / `registry.npmjs.org` 等域名，且无本地 JDK/Gradle 缓存，无法访问 `services.gradle.org` 与 `dl.google.com` 下载 Gradle 发行版与 AGP，因此最终 APK 组装需在 Code on the Go / Android Studio 本机执行。在此之前，C++ 原生库（3 个 ABI）、JNI 符号闭合、全部 Java 源码（真实 `javac` + Android 36 `android.jar`）与全部 XML 资源均已在沙箱内用真实工具链逐一编译/解析通过（详见下表）。
 

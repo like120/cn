@@ -70,14 +70,6 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    sourceSets {
-        named("main") {
-            // Guard against stale template fragments left on disk when cn.7z was previously
-            // unpacked into the same project folder (ZIP overlay does not delete extra files).
-            java.exclude("com/example/cn/ui/**")
-        }
-    }
-
     buildTypes {
         release {
             if (hasValidSigningProps) {
